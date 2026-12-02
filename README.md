@@ -1,0 +1,111 @@
+# GitHub Issue Advisor (ACP + Code-Aware)
+
+一个面向开发者的 **Chrome MV3 Side Panel 扩展 + 本地只读 ACP Bridge**：在任意 GitHub Issue 页面一键生成**结合真实仓库源码**的处理建议，并在同一分析上下文中通过补充背景增量更新方案、直观展示步骤变化与待澄清项闭环。
+
+## 核心特性
+
+- **BYOA（Bring Your Own Agent，纯 ACP 协议）**：基于标准 [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) 驱动你本机已安装的 Coding Agent（`opencode acp`、`devin acp`、`codex-acp`、`claude-agent-acp` 或自定义 ACP Agent），无需单独配置模型 API Key。
+- **只读代码感知 + 可验证代码行链接**：
+  - 自动匹配本机已有 Git 仓库（支持 fork 的 `upstream` / `origin` 多 remote），未命中时支持体积提示 + 一键浅克隆，或降级为仅 Issue 模式；
+  - 分析前先做 `git grep` 廉价预检索定位候选文件；
+  - 每条代码引用在隔离快照中校验文件与行号有效性，通过的直接渲染为可点击的 GitHub `#L行号` 外链。
+- **增量补充与条目级差异闭环**：
+  - 侧边面板展示 **Issue 标题与原链接**、**问题摘要**、**建议处理步骤**、**待澄清信息**；
+  - 待澄清项旁提供 **「补充这条」** 快捷按钮；提交补充背景后复用同一 ACP session 产出新版本，通过确定性 Diff 校正精确标出 `新增` / `已调整`（可展开旧版原文）/ `已移除`（删除线）与 `已澄清` 状态，消除模型微调措辞噪音。
+- **四层只读安全隔离 + 本地鉴权**：
+  - 专为「公开 Issue 正文存在提示词注入」场景设计，永不触碰你的真实工作区。
+
+## 架构概览
+
+```mermaid
+flowchart LR
+  GH["GitHub Issue Page\n(Content Script Button)"] -->|sync sidePanel.open| SP["Chrome MV3 Side Panel\n(React + WXT)"]
+  SP <-->|Bearer Token + Fixed Origin\nHTTP / SSE| BR["Local ACP Bridge\n(127.0.0.1:4319)"]
+  BR -->|gh issue view / REST| API["GitHub Issue & Comments"]
+  BR -->|Isolated Git Snapshot\nowner__repo@sha__num| SNAP["Read-Only Snapshot CWD"]
+  BR <-->|ACP stdio JSON-RPC| AGENT["Local ACP Agent\n(opencode / devin / codex / claude)"]
+  AGENT -.->|Read-Only| SNAP
+```
+
+### 仓库结构
+
+| 包 | 职责 |
+|---|---|
+| `packages/shared` | 共享 Zod Schema、JSON 抽取、自包含防注入 Prompt 构造器、确定性条目级 Diff 校正、Markdown 导出 |
+| `apps/bridge` | 本地只读 ACP Bridge（Token 配对与 Host/Origin 鉴权、`gh` 抓 Issue、三级仓库解析与隔离快照、`git grep` 预检索、ACP 进程池与权限护栏、代码行校验、SSE 单飞与断线保活） |
+| `apps/extension` | Chrome MV3 扩展（WXT + React）：Issue 页轻量按钮注入、原生 Side Panel 窄屏 UI、版本管理、错误与空状态处理、DOM 兜底提取 |
+
+## 快速开始
+
+### 前置条件
+
+- Node.js `>= 20`、`pnpm >= 9`、`git`
+- 至少一个本机可用的 ACP Agent（例如 `opencode`、`devin`、`codex-acp`、`claude-agent-acp`）
+- 推荐安装并登录 [GitHub CLI (`gh`)](https://cli.github.com/)（用于完整拉取 Markdown 正文、近期评论及私有仓库 Issue）
+
+### 1. 安装依赖并构建
+
+```bash
+pnpm install
+pnpm build
+```
+
+### 2. 启动本地 ACP Bridge
+
+```bash
+pnpm dev:bridge
+```
+
+首次启动会自动：
+- 生成 32 字节随机配对 Token 并保存到 `~/.issue-advisor/token`（权限 `0600`，可用 `cat ~/.issue-advisor/token` 查看）；
+- 生成配置文件 `~/.issue-advisor/config.json` 并自动探测本机可用的 ACP Agent 与常见代码目录。
+
+### 3. 在 Chrome 加载扩展并配对
+
+1. 打开 `chrome://extensions/`，开启右上角 **开发者模式**。
+2. 点击 **加载已解压的扩展程序**，选择 `apps/extension/.output/chrome-mv3`。
+3. 打开任意 GitHub Issue 页面（`https://github.com/<owner>/<repo>/issues/<number>`），点击页面内的 **「生成处理建议」** 按钮（或点击工具栏插件图标）。
+4. 点击面板右上角设置图标，粘贴 `~/.issue-advisor/token` 中的配对 Token，点击 **「保存并测试连接」** 即可开始使用。
+
+## 配置文件 (`~/.issue-advisor/config.json`)
+
+为避免浏览器侧通过 HTTP 注入可执行命令或任意本地路径，自定义 Agent 命令、`scanRoots` 与 `repoOverrides` 仅支持本地手动编辑：
+
+```json
+{
+  "port": 4319,
+  "selectedAgentId": "opencode",
+  "scanRoots": [
+    "/Users/you/workspace",
+    "/Users/you/Projects"
+  ],
+  "repoOverrides": {
+    "owner/repo": "/Users/you/path/to/local-repo"
+  },
+  "customAgents": {},
+  "initialTimeoutMs": 300000,
+  "followUpTimeoutMs": 180000
+}
+```
+
+## 安全与只读边界
+
+公开仓库的 Issue 标题、正文与评论由外部第三方控制，存在提示词注入风险。本工具采用多层防御：
+
+1. **隔离快照 `cwd`**：Agent 永远运行在 `~/.issue-advisor/snapshots/<owner>__<repo>@<sha>__<issueNumber>` 的独立 Git 快照中，绝不指向你的真实工作区。
+2. **强制切入并持续核对只读模式**：`session/new` 后切入并核对只读模式（兼容 ACP `configOptions` 与 `modes`），会话中途离开只读模式立即作废并中止。
+3. **默认拒绝权限回调 + 快照越界拦截**：仅放行快照根目录内的 `read` / `search` / `think`，拒绝 `edit` / `delete` / `execute` / `fetch` 及任何快照外路径读取。
+4. **Prompt 隔离 + 事后验污**：Issue 正文与评论经闭合标签转义后包裹于 `<untrusted_issue_data>`；每轮结束后执行 `git -c core.fsmonitor=false status --porcelain --ignored --untracked-files=all`，发现任何改动立即标为不可信并销毁快照。
+5. **本地 Bridge 鉴权**：仅绑定 `127.0.0.1`，严格校验 `Host`、固定扩展 ID `Origin` 与 `Authorization: Bearer <token>`。
+
+## 开发与测试
+
+```bash
+pnpm typecheck   # 全量 TypeScript 类型检查
+pnpm test        # 运行 shared / bridge (含 Mock ACP 集成测试) / extension 单测
+pnpm build       # 构建全部包与 Chrome MV3 扩展
+```
+
+## License
+
+[MIT](./LICENSE)

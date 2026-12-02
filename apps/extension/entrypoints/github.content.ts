@@ -1,0 +1,55 @@
+import { parseGitHubIssueUrl, type IssueSession } from "@issue-advisor/shared";
+import { TRIGGER_BUTTON_ID, createButtonSynchronizer } from "../utils/content-button.js";
+
+export default defineContentScript({
+  matches: ["https://github.com/*"],
+  runAt: "document_idle",
+  main() {
+    const syncer = createButtonSynchronizer({
+      doc: document,
+      getHref: () => window.location.href,
+      getCachedVersionCount: async (issueKey) => {
+        try {
+          const storageKey = `advisor:issue:${issueKey}`;
+          const data = await chrome.storage.local.get(storageKey);
+          const session = data[storageKey] as IssueSession | undefined;
+          return session?.versions?.length ?? 0;
+        } catch {
+          return 0;
+        }
+      },
+      onTriggerClick: (issueUrl) => {
+        chrome.runtime.sendMessage({ type: "OPEN_AND_ANALYZE", issueUrl }, () => {
+          void chrome.runtime.lastError;
+        });
+      },
+    });
+
+    const observer = new MutationObserver(() => {
+      const parsed = parseGitHubIssueUrl(window.location.href);
+      if (!parsed) {
+        if (document.getElementById(TRIGGER_BUTTON_ID)) syncer.removeExistingButtons();
+        return;
+      }
+      if (
+        !document.getElementById(TRIGGER_BUTTON_ID) ||
+        syncer.getLastHref() !== window.location.href
+      ) {
+        void syncer.syncButton();
+      }
+    });
+    observer.observe(document.documentElement, { childList: true, subtree: true });
+
+    window.addEventListener("popstate", () => void syncer.syncButton());
+    document.addEventListener("turbo:load", () => void syncer.syncButton());
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local") return;
+      const parsed = parseGitHubIssueUrl(window.location.href);
+      if (parsed && changes[`advisor:issue:${parsed.key}`]) {
+        void syncer.syncButton(true);
+      }
+    });
+
+    void syncer.syncButton();
+  },
+});

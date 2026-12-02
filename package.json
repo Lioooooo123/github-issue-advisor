@@ -1,0 +1,20 @@
+{
+  "name": "github-issue-advisor",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev:bridge": "pnpm --filter @issue-advisor/bridge dev",
+    "dev:ext": "pnpm --filter @issue-advisor/extension dev",
+    "build:shared": "pnpm --filter @issue-advisor/shared build",
+    "build:bridge": "pnpm --filter @issue-advisor/bridge build",
+    "build:ext": "pnpm --filter @issue-advisor/extension build",
+    "build": "pnpm build:shared && pnpm build:bridge && pnpm build:ext",
+    "test": "pnpm -r test",
+    "typecheck": "pnpm -r typecheck"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  }
+}

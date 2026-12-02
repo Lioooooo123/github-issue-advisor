@@ -1,0 +1,1712 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  LARGE_REPO_WARNING_KB,
+  formatAnalysisAsMarkdown,
+  parseGitHubIssueUrl,
+  type AnalysisResult,
+  type AnalyzeErrorCode,
+  type AnalyzeSseEvent,
+  type BridgeHealth,
+  type IssueSession,
+  type IssueSnapshot,
+  type PresearchCandidate,
+  type RepoContext,
+  type RepoResolveResponse,
+} from "@issue-advisor/shared";
+import {
+  BridgeHttpError,
+  analyzeIssueStream,
+  attachRunStream,
+  cancelAnalysis,
+  cancelRepoClone,
+  cloneRepoStream,
+  fetchBridgeHealth,
+  fetchIssueFromBridge,
+  fetchLatestRun,
+  pingBridge,
+  resolveRepo,
+} from "../../utils/bridge-api.js";
+import { extractIssueFromTabDom } from "../../utils/dom-extractor.js";
+import {
+  consumePendingAction,
+  loadIssueSession,
+  loadSettings,
+  saveIssueSession,
+  saveSettings,
+  type ExtensionSettings,
+} from "../../utils/storage.js";
+import { SettingsView } from "./SettingsView.js";
+import {
+  IconAlert,
+  IconCheck,
+  IconChevronDown,
+  IconChevronRight,
+  IconCopy,
+  IconExternalLink,
+  IconFileCode,
+  IconGear,
+  IconGitBranch,
+  IconIssueOpened,
+  IconKebab,
+  IconReply,
+  IconRepo,
+  IconSync,
+} from "./icons.js";
+
+type BridgeConnectionState = "checking" | "connected" | "unreachable" | "unpaired";
+
+interface UiErrorState {
+  code: AnalyzeErrorCode | "repo_needs_clone";
+  message: string;
+  hint?: string;
+}
+
+interface ActiveProgressState {
+  runId: string | null;
+  stageMessage: string;
+  currentFile?: string;
+  filesReadCount: number;
+  candidates: PresearchCandidate[];
+  startedAt: number;
+}
+
+interface RunAnalysisOptions {
+  url: string;
+  tabId: number | null;
+  cfg: ExtensionSettings;
+  existingSession: IssueSession | null;
+  supplement: string | null;
+  repoModePreference?: "auto" | "issue_only";
+  selectedLocalPath?: string;
+  allowUnverifiedReadOnly?: boolean;
+  forceFreshSnapshot?: boolean;
+}
+
+function mergeRunResultIntoSession(
+  existing: IssueSession | null,
+  payload: {
+    runId: string;
+    issueSnapshot: IssueSnapshot;
+    result: AnalysisResult;
+    repoContext: RepoContext;
+    acpSessionId: string | null;
+    agentId: string;
+    supplement: string | null;
+  },
+): { session: IssueSession; changed: boolean } {
+  // B1: Deduplicate strictly by runId
+  if (existing?.versions.some((v) => v.runId && v.runId === payload.runId)) {
+    return { session: existing, changed: false };
+  }
+
+  // B1: Consistent semantics: supplement === null always represents an initial/fresh v1 run;
+  // supplement !== null appends a follow-up version onto existing versions.
+  const baseVersions = payload.supplement && existing ? existing.versions : [];
+  const nextSession: IssueSession = {
+    issueSnapshot: payload.supplement && existing ? existing.issueSnapshot : payload.issueSnapshot,
+    acpSessionId: payload.acpSessionId,
+    versions: [
+      ...baseVersions,
+      {
+        version: baseVersions.length + 1,
+        runId: payload.runId,
+        supplement: payload.supplement,
+        result: payload.result,
+        repoContext: payload.repoContext,
+        createdAt: new Date().toISOString(),
+        agentId: payload.agentId,
+      },
+    ],
+  };
+  return { session: nextSession, changed: true };
+}
+
+export const App: React.FC = () => {
+  const [settings, setSettings] = useState<ExtensionSettings | null>(null);
+  const [connState, setConnState] = useState<BridgeConnectionState>("checking");
+  const [health, setHealth] = useState<BridgeHealth | null>(null);
+  const [view, setView] = useState<"main" | "settings">("main");
+
+  const [activeTabId, setActiveTabId] = useState<number | null>(null);
+  const [activeUrl, setActiveUrl] = useState<string>("");
+  const [navSwitchPrompt, setNavSwitchPrompt] = useState<{ url: string; issueKey: string } | null>(
+    null,
+  );
+
+  const [session, setSession] = useState<IssueSession | null>(null);
+  const [viewingVersionIdx, setViewingVersionIdx] = useState<number>(-1);
+  const [repoInfo, setRepoInfo] = useState<RepoResolveResponse | null>(null);
+
+  const [contextExpanded, setContextExpanded] = useState(false);
+  const [resolvedExpanded, setResolvedExpanded] = useState(false);
+  const [expandedPrevSteps, setExpandedPrevSteps] = useState<Record<string, boolean>>({});
+  const [versionMenuOpen, setVersionMenuOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+
+  const [progress, setProgress] = useState<ActiveProgressState | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [cloning, setCloning] = useState<{ line: string; controller: AbortController } | null>(
+    null,
+  );
+  const [uiError, setUiError] = useState<UiErrorState | null>(null);
+
+  const [supplementText, setSupplementText] = useState("");
+  const [composerFocused, setComposerFocused] = useState(false);
+  const [copiedFlag, setCopiedFlag] = useState(false);
+  const [copiedCmdFlag, setCopiedCmdFlag] = useState(false);
+
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const currentIssueKeyRef = useRef<string | null>(null);
+  const progressRef = useRef<ActiveProgressState | null>(null);
+  const runTokenRef = useRef(0);
+  const activeStreamAbortRef = useRef<AbortController | null>(null);
+  const lastRequestRef = useRef<RunAnalysisOptions | null>(null);
+
+  progressRef.current = progress;
+
+  const parsedIssue = useMemo(() => parseGitHubIssueUrl(activeUrl), [activeUrl]);
+  const currentVersion = useMemo(() => {
+    if (!session || session.versions.length === 0) return null;
+    if (viewingVersionIdx >= 0 && viewingVersionIdx < session.versions.length) {
+      return session.versions[viewingVersionIdx]!;
+    }
+    return session.versions[session.versions.length - 1]!;
+  }, [session, viewingVersionIdx]);
+
+  // Live timer while analyzing
+  useEffect(() => {
+    if (!progress) {
+      setElapsedSec(0);
+      return;
+    }
+    const id = window.setInterval(() => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - progress.startedAt) / 1000)));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [progress]);
+
+  // Detach client stream on unmount (without cancelling bridge execution)
+  useEffect(() => {
+    return () => {
+      activeStreamAbortRef.current?.abort();
+    };
+  }, []);
+
+  const checkBridge = useCallback(async (cfg: ExtensionSettings): Promise<BridgeHealth | null> => {
+    setConnState("checking");
+    const alive = await pingBridge(cfg.bridgeUrl);
+    if (!alive) {
+      setConnState("unreachable");
+      setHealth(null);
+      return null;
+    }
+    if (!cfg.token) {
+      setConnState("unpaired");
+      setHealth(null);
+      return null;
+    }
+    try {
+      const h = await fetchBridgeHealth(cfg.bridgeUrl, cfg.token);
+      setHealth(h);
+      setConnState("connected");
+      return h;
+    } catch (err) {
+      if (err instanceof BridgeHttpError && err.status === 401) {
+        setConnState("unpaired");
+      } else {
+        setConnState("unreachable");
+      }
+      setHealth(null);
+      return null;
+    }
+  }, []);
+
+  // Query active tab directly in currentWindow (avoids lastFocusedWindow DevTools focus pitfall)
+  const queryActiveTab = useCallback(async (): Promise<{ tabId: number | null; url: string }> => {
+    try {
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      const tab = tabs[0];
+      return { tabId: tab?.id ?? null, url: tab?.url ?? "" };
+    } catch {
+      return { tabId: null, url: "" };
+    }
+  }, []);
+
+  const fetchIssueSnapshot = useCallback(
+    async (
+      url: string,
+      tabId: number | null,
+      cfg: ExtensionSettings,
+    ): Promise<IssueSnapshot> => {
+      const parsed = parseGitHubIssueUrl(url);
+      if (!parsed) throw new Error("当前页面不是 GitHub Issue");
+
+      try {
+        return await fetchIssueFromBridge(cfg.bridgeUrl, cfg.token, {
+          owner: parsed.owner,
+          repo: parsed.repo,
+          number: parsed.number,
+        });
+      } catch {
+        if (tabId !== null) {
+          const domSnap = await extractIssueFromTabDom(tabId, url);
+          if (domSnap) return domSnap;
+        }
+        throw new Error("无法通过 gh CLI、GitHub API 或页面 DOM 读取该 Issue 内容");
+      }
+    },
+    [],
+  );
+
+  const createStreamEventHandler = useCallback(
+    (params: {
+      token: number;
+      issueKey: string;
+      owner: string;
+      repo: string;
+      cfg: ExtensionSettings;
+      fallbackIssueSnapshot: IssueSnapshot | null;
+      existingSession: IssueSession | null;
+      supplement: string | null;
+    }) => {
+      return (event: AnalyzeSseEvent) => {
+        const isStillCurrent =
+          runTokenRef.current === params.token && currentIssueKeyRef.current === params.issueKey;
+
+        if (event.type === "run_started") {
+          if (!isStillCurrent) return;
+          setProgress((prev) =>
+            prev
+              ? { ...prev, runId: event.runId, stageMessage: `已启动 ${event.agentLabel}` }
+              : {
+                  runId: event.runId,
+                  stageMessage: `已启动 ${event.agentLabel}`,
+                  filesReadCount: 0,
+                  candidates: [],
+                  startedAt: Date.now(),
+                },
+          );
+        } else if (event.type === "status") {
+          if (!isStillCurrent) return;
+          setProgress((prev) => (prev ? { ...prev, stageMessage: event.message } : prev));
+        } else if (event.type === "presearch") {
+          if (!isStillCurrent) return;
+          setProgress((prev) => (prev ? { ...prev, candidates: event.candidates } : prev));
+        } else if (event.type === "tool_activity") {
+          if (!isStillCurrent) return;
+          setProgress((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  stageMessage: event.filePath ? `正在读 ${event.filePath}` : event.title,
+                  currentFile: event.filePath ?? prev.currentFile,
+                  filesReadCount: event.filesReadCount,
+                }
+              : prev,
+          );
+        } else if (event.type === "result") {
+          // Always persist result to storage even if user navigated away (M3),
+          // then update React state ONLY if still viewing the same issue & stream token.
+          void (async () => {
+            const latestStored = await loadIssueSession(params.issueKey);
+            let snapshot = params.fallbackIssueSnapshot ?? latestStored?.issueSnapshot ?? null;
+            if (!snapshot) {
+              const latest = await fetchLatestRun(
+                params.cfg.bridgeUrl,
+                params.cfg.token,
+                params.issueKey,
+              ).catch(() => null);
+              snapshot = latest?.result?.issueSnapshot ?? null;
+            }
+            if (!snapshot) return;
+
+            const merged = mergeRunResultIntoSession(latestStored ?? params.existingSession, {
+              runId: event.runId,
+              issueSnapshot: snapshot,
+              result: event.result,
+              repoContext: event.repoContext,
+              acpSessionId: event.acpSessionId,
+              agentId: event.agentId,
+              supplement: params.supplement,
+            });
+            if (merged.changed) {
+              await saveIssueSession(merged.session);
+            }
+
+            if (
+              runTokenRef.current === params.token &&
+              currentIssueKeyRef.current === params.issueKey
+            ) {
+              setSession(merged.session);
+              setViewingVersionIdx(merged.session.versions.length - 1);
+              setProgress(null);
+              if (params.supplement) setSupplementText("");
+            }
+          })();
+        } else if (event.type === "error") {
+          if (!isStillCurrent) return;
+          setProgress(null);
+          if (event.code === "repo_not_found") {
+            setUiError({
+              code: "repo_needs_clone",
+              message: event.message,
+              hint: event.hint,
+            });
+            resolveRepo(params.cfg.bridgeUrl, params.cfg.token, {
+              owner: params.owner,
+              repo: params.repo,
+            })
+              .then((res) => {
+                if (currentIssueKeyRef.current === params.issueKey) setRepoInfo(res);
+              })
+              .catch(() => {});
+          } else if (event.code !== "analysis_cancelled") {
+            setUiError({
+              code: event.code,
+              message: event.message,
+              hint: event.hint,
+            });
+          }
+        }
+      };
+    },
+    [],
+  );
+
+  const attachToRunningStream = useCallback(
+    async (params: {
+      issueKey: string;
+      owner: string;
+      repo: string;
+      cfg: ExtensionSettings;
+      existingSession: IssueSession | null;
+      runId?: string;
+    }) => {
+      activeStreamAbortRef.current?.abort();
+      const abortController = new AbortController();
+      activeStreamAbortRef.current = abortController;
+      const myToken = ++runTokenRef.current;
+
+      setUiError(null);
+      setProgress({
+        runId: params.runId ?? null,
+        stageMessage: "已重新连接到进行中的分析...",
+        filesReadCount: 0,
+        candidates: [],
+        startedAt: Date.now(),
+      });
+
+      const onEvent = createStreamEventHandler({
+        token: myToken,
+        issueKey: params.issueKey,
+        owner: params.owner,
+        repo: params.repo,
+        cfg: params.cfg,
+        fallbackIssueSnapshot: params.existingSession?.issueSnapshot ?? null,
+        existingSession: params.existingSession,
+        supplement: null,
+      });
+
+      try {
+        await attachRunStream(
+          params.cfg.bridgeUrl,
+          params.cfg.token,
+          params.issueKey,
+          onEvent,
+          abortController.signal,
+        );
+      } catch {
+        // If stream closed before result arrived (e.g., finished right between status check and attach),
+        // fetch latest completed result once.
+        if (runTokenRef.current === myToken && !abortController.signal.aborted) {
+          const latest = await fetchLatestRun(
+            params.cfg.bridgeUrl,
+            params.cfg.token,
+            params.issueKey,
+          ).catch(() => null);
+          if (latest?.found && latest.status === "completed" && latest.result) {
+            const latestStored = await loadIssueSession(params.issueKey);
+            const merged = mergeRunResultIntoSession(latestStored ?? params.existingSession, latest.result);
+            if (merged.changed) await saveIssueSession(merged.session);
+            if (currentIssueKeyRef.current === params.issueKey) {
+              setSession(merged.session);
+              setViewingVersionIdx(merged.session.versions.length - 1);
+            }
+          }
+          if (currentIssueKeyRef.current === params.issueKey) {
+            setProgress(null);
+          }
+        }
+      }
+    },
+    [createStreamEventHandler],
+  );
+
+  const loadOrRecoverIssue = useCallback(
+    async (
+      url: string,
+      cfg: ExtensionSettings,
+      currentHealth: BridgeHealth | null,
+    ): Promise<{ session: IssueSession | null; isRunning: boolean }> => {
+      // Detach any stream belonging to a previous issue (M2/M3)
+      activeStreamAbortRef.current?.abort();
+      runTokenRef.current++;
+
+      const parsed = parseGitHubIssueUrl(url);
+      setActiveUrl(url);
+      setNavSwitchPrompt(null);
+      setUiError(null);
+      setProgress(null);
+      setRepoInfo(null);
+      setExpandedPrevSteps({});
+      setContextExpanded(false);
+      setVersionMenuOpen(false);
+      setMoreMenuOpen(false);
+
+      if (!parsed) {
+        currentIssueKeyRef.current = null;
+        setSession(null);
+        setViewingVersionIdx(-1);
+        return { session: null, isRunning: false };
+      }
+
+      currentIssueKeyRef.current = parsed.key;
+      let loaded = await loadIssueSession(parsed.key);
+      setSession(loaded);
+      setViewingVersionIdx(loaded ? loaded.versions.length - 1 : -1);
+
+      let isRunning = false;
+
+      if (currentHealth) {
+        resolveRepo(cfg.bridgeUrl, cfg.token, { owner: parsed.owner, repo: parsed.repo })
+          .then((res) => {
+            if (currentIssueKeyRef.current === parsed.key) setRepoInfo(res);
+          })
+          .catch(() => {});
+
+        // B1: Recover completed or still-running runs even when `loaded` is null!
+        try {
+          const latest = await fetchLatestRun(cfg.bridgeUrl, cfg.token, parsed.key);
+          if (currentIssueKeyRef.current !== parsed.key) {
+            return { session: loaded, isRunning: false };
+          }
+          if (latest.found && latest.status === "completed" && latest.result) {
+            const merged = mergeRunResultIntoSession(loaded, latest.result);
+            if (merged.changed) {
+              await saveIssueSession(merged.session);
+            }
+            loaded = merged.session;
+            setSession(loaded);
+            setViewingVersionIdx(loaded.versions.length - 1);
+          } else if (latest.found && latest.status === "running") {
+            isRunning = true;
+            void attachToRunningStream({
+              issueKey: parsed.key,
+              owner: parsed.owner,
+              repo: parsed.repo,
+              cfg,
+              existingSession: loaded,
+              runId: latest.runId,
+            });
+          }
+        } catch {
+          // ignore recovery failures
+        }
+      }
+
+      return { session: loaded, isRunning };
+    },
+    [attachToRunningStream],
+  );
+
+  const runAnalysis = useCallback(
+    async (opts: RunAnalysisOptions) => {
+      const parsed = parseGitHubIssueUrl(opts.url);
+      if (!parsed) return;
+
+      // H3: Remember exact request arguments so "Retry" never wipes follow-up history
+      lastRequestRef.current = opts;
+
+      // M2: Abort any prior client SSE fetch and allocate a fresh stream token
+      activeStreamAbortRef.current?.abort();
+      const streamAbort = new AbortController();
+      activeStreamAbortRef.current = streamAbort;
+      const myToken = ++runTokenRef.current;
+
+      setUiError(null);
+      setProgress({
+        runId: null,
+        stageMessage: "正在读取 Issue 内容...",
+        filesReadCount: 0,
+        candidates: [],
+        startedAt: Date.now(),
+      });
+
+      try {
+        let issueSnapshot: IssueSnapshot;
+        if (opts.supplement && opts.existingSession && !opts.forceFreshSnapshot) {
+          issueSnapshot = opts.existingSession.issueSnapshot;
+        } else {
+          issueSnapshot = await fetchIssueSnapshot(opts.url, opts.tabId, opts.cfg);
+        }
+
+        if (streamAbort.signal.aborted || runTokenRef.current !== myToken) return;
+
+        const repoSlug = `${parsed.owner}/${parsed.repo}`.toLowerCase();
+        const chosenLocalPath =
+          opts.selectedLocalPath ?? opts.cfg.preferredLocalPaths[repoSlug];
+
+        const previousVersions =
+          opts.supplement && opts.existingSession ? opts.existingSession.versions : [];
+        const previousResult: AnalysisResult | null =
+          previousVersions.length > 0
+            ? previousVersions[previousVersions.length - 1]!.result
+            : null;
+        const previousSupplements = previousVersions
+          .map((v) => v.supplement)
+          .filter((s): s is string => Boolean(s));
+
+        const onEvent = createStreamEventHandler({
+          token: myToken,
+          issueKey: parsed.key,
+          owner: parsed.owner,
+          repo: parsed.repo,
+          cfg: opts.cfg,
+          fallbackIssueSnapshot: issueSnapshot,
+          existingSession: opts.existingSession,
+          supplement: opts.supplement,
+        });
+
+        await analyzeIssueStream(
+          opts.cfg.bridgeUrl,
+          opts.cfg.token,
+          {
+            issueSnapshot,
+            supplement: opts.supplement,
+            previousSupplements,
+            previousResult,
+            selectedLocalPath: chosenLocalPath,
+            repoModePreference: opts.repoModePreference ?? "auto",
+            allowUnverifiedReadOnly:
+              opts.allowUnverifiedReadOnly ?? opts.cfg.allowUnverifiedReadOnly,
+          },
+          onEvent,
+          streamAbort.signal,
+        );
+      } catch (err) {
+        if (streamAbort.signal.aborted || runTokenRef.current !== myToken) return;
+        setProgress(null);
+        if (err instanceof BridgeHttpError && err.status === 401) {
+          setConnState("unpaired");
+          setUiError({
+            code: "unauthorized",
+            message: "Bridge 配对 Token 失效，请重新配置。",
+          });
+        } else {
+          setUiError({
+            code: "internal_error",
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    },
+    [createStreamEventHandler, fetchIssueSnapshot],
+  );
+
+  // Initial mount: load settings, check bridge, read active tab & consume pending action
+  useEffect(() => {
+    let mounted = true;
+    void (async () => {
+      const cfg = await loadSettings();
+      if (!mounted) return;
+      setSettings(cfg);
+
+      const h = await checkBridge(cfg);
+      if (!mounted) return;
+
+      const tab = await queryActiveTab();
+      if (!mounted) return;
+      setActiveTabId(tab.tabId);
+
+      const pending = await consumePendingAction(tab.tabId ?? undefined);
+      const targetUrl = pending?.issueUrl || tab.url;
+      const { session: loaded, isRunning } = await loadOrRecoverIssue(targetUrl, cfg, h);
+
+      if (mounted && pending?.autoAnalyze && h && !isRunning && parseGitHubIssueUrl(targetUrl)) {
+        if (!loaded || loaded.versions.length === 0) {
+          void runAnalysis({
+            url: targetUrl,
+            tabId: pending.tabId ?? tab.tabId,
+            cfg,
+            existingSession: loaded,
+            supplement: null,
+          });
+        }
+      }
+    })();
+
+    return () => {
+      mounted = false;
+    };
+  }, [checkBridge, loadOrRecoverIssue, queryActiveTab, runAnalysis]);
+
+  // Listen to messages from background (button click while panel already open & same-tab navigation)
+  useEffect(() => {
+    const listener = (msg: unknown) => {
+      if (!msg || typeof msg !== "object") return;
+      const m = msg as Record<string, unknown>;
+
+      if (m.type === "SIDEPANEL_TRIGGER_ANALYZE" && typeof m.issueUrl === "string" && settings) {
+        // M7: Immediately clear pendingAction so a later remount won't double-trigger
+        void consumePendingAction();
+        const parsed = parseGitHubIssueUrl(m.issueUrl);
+        // M7: Ignore duplicate clicks when this exact issue is already running
+        if (parsed && parsed.key === currentIssueKeyRef.current && progressRef.current) {
+          return;
+        }
+        const tId = typeof m.tabId === "number" ? m.tabId : activeTabId;
+        setActiveTabId(tId);
+        void loadOrRecoverIssue(m.issueUrl, settings, health).then(({ session: loaded, isRunning }) => {
+          if (health && !isRunning && (!loaded || loaded.versions.length === 0)) {
+            void runAnalysis({
+              url: m.issueUrl as string,
+              tabId: tId,
+              cfg: settings,
+              existingSession: loaded,
+              supplement: null,
+            });
+          }
+        });
+      }
+
+      if (m.type === "TAB_ISSUE_NAVIGATED" && typeof m.url === "string" && m.isActive) {
+        if (activeTabId !== null && m.tabId !== activeTabId) return;
+        const nextParsed = parseGitHubIssueUrl(m.url);
+        if (nextParsed && nextParsed.key !== currentIssueKeyRef.current) {
+          setNavSwitchPrompt({ url: m.url, issueKey: nextParsed.key });
+        }
+      }
+    };
+
+    chrome.runtime.onMessage.addListener(listener);
+    return () => chrome.runtime.onMessage.removeListener(listener);
+  }, [activeTabId, health, loadOrRecoverIssue, runAnalysis, settings]);
+
+  const handleRetryLast = (overrides?: Partial<RunAnalysisOptions>) => {
+    if (!settings) return;
+    const base = lastRequestRef.current;
+    if (base && parseGitHubIssueUrl(base.url)?.key === parsedIssue?.key) {
+      void runAnalysis({
+        ...base,
+        cfg: settings,
+        ...overrides,
+      });
+      return;
+    }
+    void runAnalysis({
+      url: activeUrl,
+      tabId: activeTabId,
+      cfg: settings,
+      existingSession: session,
+      supplement: null,
+      ...overrides,
+    });
+  };
+
+  const handleCloneAndAnalyze = async () => {
+    if (!settings || !parsedIssue) return;
+    const ac = new AbortController();
+    setUiError(null);
+    setCloning({ line: `正在浅克隆 ${parsedIssue.owner}/${parsedIssue.repo}...`, controller: ac });
+    try {
+      await cloneRepoStream(
+        settings.bridgeUrl,
+        settings.token,
+        { owner: parsedIssue.owner, repo: parsedIssue.repo },
+        (line) => setCloning((prev) => (prev ? { ...prev, line } : prev)),
+        ac.signal,
+      );
+      setCloning(null);
+      const updatedRepo = await resolveRepo(settings.bridgeUrl, settings.token, {
+        owner: parsedIssue.owner,
+        repo: parsedIssue.repo,
+      });
+      setRepoInfo(updatedRepo);
+      handleRetryLast({ repoModePreference: "auto" });
+    } catch (err) {
+      setCloning(null);
+      if (!ac.signal.aborted) {
+        setUiError({
+          code: "repo_needs_clone",
+          message: `克隆失败：${err instanceof Error ? err.message : String(err)}`,
+          hint: "可检查 gh/git 权限，或改用「仅 Issue 模式」分析。",
+        });
+      }
+    }
+  };
+
+  const handleCancelClone = async () => {
+    cloning?.controller.abort();
+    setCloning(null);
+    if (settings && parsedIssue) {
+      await cancelRepoClone(settings.bridgeUrl, settings.token, {
+        owner: parsedIssue.owner,
+        repo: parsedIssue.repo,
+      });
+    }
+  };
+
+  const handleCancelAnalysis = async () => {
+    if (!settings || !progress) return;
+    const runIdToCancel = progress.runId ?? undefined;
+    // M2: Abort local fetch stream immediately and advance token so stale events are ignored
+    activeStreamAbortRef.current?.abort();
+    runTokenRef.current++;
+    setProgress(null);
+    await cancelAnalysis(settings.bridgeUrl, settings.token, {
+      runId: runIdToCancel,
+      issueKey: parsedIssue?.key,
+    });
+  };
+
+  const handleSubmitSupplement = () => {
+    const trimmed = supplementText.trim();
+    if (!trimmed || !settings || !session || progress) return;
+    void runAnalysis({
+      url: activeUrl,
+      tabId: activeTabId,
+      cfg: settings,
+      existingSession: session,
+      supplement: trimmed,
+      repoModePreference:
+        currentVersion?.repoContext.mode === "issue_only" ? "issue_only" : "auto",
+    });
+  };
+
+  const handlePrefillQuestion = (questionText: string) => {
+    setSupplementText(`关于「${questionText}」：`);
+    setComposerFocused(true);
+    window.setTimeout(() => {
+      const el = composerRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
+    }, 20);
+  };
+
+  const handleCopyMarkdown = async () => {
+    if (!session || !currentVersion) return;
+    const supplements = session.versions
+      .slice(0, viewingVersionIdx + 1)
+      .map((v) => v.supplement)
+      .filter((s): s is string => Boolean(s));
+    const md = formatAnalysisAsMarkdown(
+      session.issueSnapshot,
+      currentVersion.result,
+      currentVersion.repoContext,
+      currentVersion.version,
+      supplements,
+    );
+    await navigator.clipboard.writeText(md);
+    setCopiedFlag(true);
+    window.setTimeout(() => setCopiedFlag(false), 1800);
+  };
+
+  const handleSelectLocalCandidate = async (localPath: string) => {
+    if (!settings || !parsedIssue) return;
+    const slug = `${parsedIssue.owner}/${parsedIssue.repo}`.toLowerCase();
+    const updated = await saveSettings({
+      preferredLocalPaths: { [slug]: localPath },
+    });
+    setSettings(updated);
+    setContextExpanded(false);
+    await runAnalysis({
+      url: activeUrl,
+      tabId: activeTabId,
+      cfg: updated,
+      existingSession: session,
+      supplement: null,
+      selectedLocalPath: localPath,
+    });
+  };
+
+  const statusDotClass =
+    connState === "connected" ? "ok" : connState === "checking" ? "warn" : "err";
+
+  const activeIssueTitle =
+    session?.issueSnapshot.title ||
+    (parsedIssue ? `Issue #${parsedIssue.number}` : "GitHub Issue Advisor");
+
+  const contextSummaryLine = useMemo(() => {
+    if (!session || !currentVersion) return null;
+    const rc = currentVersion.repoContext;
+    const parts: string[] = [];
+    if (rc.mode === "issue_only") {
+      parts.push("仅 Issue 模式");
+    } else {
+      parts.push(`${rc.branch ?? "HEAD"}@${rc.commitShort ?? "?"}`);
+      parts.push(rc.mode === "local_snapshot" ? "本地快照" : "缓存浅克隆");
+    }
+    const commentCount = session.issueSnapshot.comments.length;
+    parts.push(commentCount > 0 ? `Issue+${commentCount} 评论` : "Issue 正文");
+    const refCount = currentVersion.result.referencedFiles.filter((f) => f.verified !== false).length;
+    if (refCount > 0) parts.push(`参考 ${refCount} 文件`);
+    return parts.join(" · ");
+  }, [currentVersion, session]);
+
+  return (
+    <div className="app-shell">
+      {/* 1. Single sticky 44px top bar */}
+      <header className="topbar">
+        <span
+          className={`status-dot ${statusDotClass}`}
+          title={
+            connState === "connected"
+              ? `Bridge 已连接 · ${health?.selectedAgentId}`
+              : connState === "unpaired"
+                ? "未配对 Token"
+                : "Bridge 未连接"
+          }
+        />
+        <div className="topbar-issue">
+          {parsedIssue ? (
+            <>
+              <span className="topbar-key">{parsedIssue.key}</span>
+              <a
+                className="topbar-title"
+                href={session?.issueSnapshot.url ?? parsedIssue.canonicalUrl}
+                target="_blank"
+                rel="noreferrer"
+                title={activeIssueTitle}
+              >
+                {activeIssueTitle}
+              </a>
+            </>
+          ) : (
+            <span className="topbar-title">GitHub Issue Advisor (ACP)</span>
+          )}
+        </div>
+        <button
+          className="icon-btn"
+          type="button"
+          title="设置"
+          onClick={() => setView((v) => (v === "settings" ? "main" : "settings"))}
+        >
+          <IconGear size={15} />
+        </button>
+      </header>
+
+      {/* Same-tab navigation prompt */}
+      {view === "main" && navSwitchPrompt && (
+        <div className="nav-banner">
+          <span>
+            当前页已切至 <strong>{navSwitchPrompt.issueKey}</strong>
+          </span>
+          <button
+            className="btn btn-xs btn-primary"
+            type="button"
+            onClick={() => {
+              if (!settings) return;
+              const target = navSwitchPrompt.url;
+              setNavSwitchPrompt(null);
+              void loadOrRecoverIssue(target, settings, health);
+            }}
+          >
+            切换
+          </button>
+        </div>
+      )}
+
+      {/* Expandable context summary row (only when an analysis exists) */}
+      {view === "main" && session && currentVersion && contextSummaryLine && (
+        <div className="context-bar">
+          <button
+            className="context-summary-btn"
+            type="button"
+            onClick={() => setContextExpanded((v) => !v)}
+          >
+            <IconGitBranch size={12} />
+            <span className="context-summary-text">{contextSummaryLine}</span>
+            {contextExpanded ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
+          </button>
+
+          {contextExpanded && (
+            <div className="context-drawer">
+              <div className="context-meta-row">
+                <span>
+                  来源：<strong>{session.issueSnapshot.source}</strong>
+                </span>
+                <span>·</span>
+                <span>
+                  正文 {session.issueSnapshot.body.length} 字
+                  {session.issueSnapshot.truncated ? "（已截断）" : ""}
+                </span>
+                {currentVersion.repoContext.fetchedAt && (
+                  <>
+                    <span>·</span>
+                    <span>
+                      快照 {new Date(currentVersion.repoContext.fetchedAt).toLocaleTimeString()}
+                    </span>
+                  </>
+                )}
+              </div>
+
+              {session.issueSnapshot.labels.length > 0 && (
+                <div className="context-meta-row">
+                  {session.issueSnapshot.labels.map((l) => (
+                    <span key={l} className="badge badge-removed">
+                      {l}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {repoInfo?.status === "local_hit" && repoInfo.candidates.length > 1 && (
+                <div className="field">
+                  <label>命中多个本地仓库（切换路径）</label>
+                  <select
+                    value={
+                      settings?.preferredLocalPaths[
+                        `${session.issueSnapshot.owner}/${session.issueSnapshot.repo}`.toLowerCase()
+                      ] ??
+                      repoInfo.selectedPath ??
+                      ""
+                    }
+                    onChange={(e) => void handleSelectLocalCandidate(e.target.value)}
+                  >
+                    {repoInfo.candidates.map((c) => (
+                      <option key={c.path} value={c.path}>
+                        {c.path} ({c.remoteName})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div>
+                <div className="section-title" style={{ marginBottom: 4 }}>
+                  <IconIssueOpened size={12} /> 已读取的 Issue 标题与正文预览
+                </div>
+                <div className="context-preview">
+                  {session.issueSnapshot.title}
+                  {"\n\n"}
+                  {session.issueSnapshot.body || "(正文为空)"}
+                </div>
+              </div>
+
+              {currentVersion.result.referencedFiles.length > 0 && (
+                <div>
+                  <div className="section-title" style={{ marginBottom: 4 }}>
+                    <IconFileCode size={12} /> 参考源码文件（
+                    {currentVersion.result.referencedFiles.length}）
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    {currentVersion.result.referencedFiles.map((f) => (
+                      <div
+                        key={f.path}
+                        style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5 }}
+                      >
+                        {f.githubUrl && f.verified !== false ? (
+                          <a
+                            href={f.githubUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{ fontFamily: "var(--font-mono)" }}
+                          >
+                            {f.path}
+                          </a>
+                        ) : (
+                          <span
+                            style={{ fontFamily: "var(--font-mono)", color: "var(--fg-subtle)" }}
+                          >
+                            {f.path} {f.verified === false ? "(未验证)" : ""}
+                          </span>
+                        )}
+                        {f.note && <span style={{ color: "var(--fg-muted)" }}>— {f.note}</span>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Settings View */}
+      {view === "settings" && settings ? (
+        <SettingsView
+          settings={settings}
+          health={health}
+          onBack={() => setView("main")}
+          onSaved={(nextSettings, nextHealth) => {
+            void saveSettings(nextSettings);
+            setSettings(nextSettings);
+            setHealth(nextHealth);
+            setConnState(
+              nextHealth ? "connected" : nextSettings.token ? "unreachable" : "unpaired",
+            );
+          }}
+        />
+      ) : (
+        <>
+          <main className="main-scroll">
+            {connState === "unreachable" && (
+              <div className="state-card">
+                <div className="state-title">
+                  <IconAlert size={14} /> 本地 ACP Bridge 未启动
+                </div>
+                <p className="state-desc">
+                  本扩展通过本地 Bridge 驱动你电脑上的 ACP Agent 只读查阅仓库代码。请先在项目目录启动 Bridge：
+                </p>
+                <div className="code-box">pnpm dev:bridge</div>
+                <div className="state-actions">
+                  <button
+                    className="btn btn-primary"
+                    type="button"
+                    onClick={async () => {
+                      await navigator.clipboard.writeText("pnpm dev:bridge");
+                      setCopiedCmdFlag(true);
+                      window.setTimeout(() => setCopiedCmdFlag(false), 1500);
+                    }}
+                  >
+                    <IconCopy size={12} /> {copiedCmdFlag ? "已复制命令" : "复制启动命令"}
+                  </button>
+                  <button
+                    className="btn"
+                    type="button"
+                    onClick={() => settings && void checkBridge(settings)}
+                  >
+                    <IconSync size={12} /> 重新连接
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {connState === "unpaired" && (
+              <div className="state-card">
+                <div className="state-title">
+                  <IconAlert size={14} /> 尚未完成配对
+                </div>
+                <p className="state-desc">
+                  本地 Bridge 已运行，但需要填入配对 Token（运行 <code>cat ~/.issue-advisor/token</code> 获取）以防止其他网页或扩展调用你的本机 Agent。
+                </p>
+                <div className="state-actions">
+                  <button
+                    className="btn btn-primary"
+                    type="button"
+                    onClick={() => setView("settings")}
+                  >
+                    <IconGear size={12} /> 去填写配对 Token
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {connState === "connected" && !parsedIssue && (
+              <div className="state-card">
+                <div className="state-title">
+                  <IconIssueOpened size={14} /> 请打开一个 GitHub Issue 页面
+                </div>
+                <p className="state-desc">
+                  在任意 <code>github.com/owner/repo/issues/123</code> 页面点击「生成处理建议」，即可读取正文并结合代码库生成建议。
+                </p>
+                <div className="state-actions">
+                  <button
+                    className="btn"
+                    type="button"
+                    onClick={async () => {
+                      if (!settings) return;
+                      const tab = await queryActiveTab();
+                      setActiveTabId(tab.tabId);
+                      await loadOrRecoverIssue(tab.url, settings, health);
+                    }}
+                  >
+                    <IconSync size={12} /> 检测当前标签页
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {cloning && (
+              <div className="state-card">
+                <div className="state-title">
+                  <IconRepo size={14} /> 正在浅克隆仓库到只读缓存...
+                </div>
+                <div className="code-box">{cloning.line}</div>
+                <div className="state-actions">
+                  <button
+                    className="btn btn-danger"
+                    type="button"
+                    onClick={() => void handleCancelClone()}
+                  >
+                    取消克隆
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {connState === "connected" && uiError && !cloning && !progress && (
+              <div className="state-card">
+                <div className="state-title">
+                  <IconAlert size={14} />
+                  {uiError.code === "repo_needs_clone"
+                    ? "本机未找到该仓库"
+                    : uiError.code === "agent_auth_required"
+                      ? "ACP Agent 尚未登录"
+                      : uiError.code === "readonly_unverified"
+                        ? "无法核对该 Agent 的只读模式"
+                        : uiError.code === "json_repair_failed"
+                          ? "模型输出格式校验失败"
+                          : "分析失败"}
+                </div>
+                <p className="state-desc">{uiError.message}</p>
+                {uiError.hint && <p className="state-desc">{uiError.hint}</p>}
+
+                {uiError.code === "repo_needs_clone" &&
+                  repoInfo?.repoSizeKb &&
+                  repoInfo.repoSizeKb > LARGE_REPO_WARNING_KB && (
+                    <div className="warning-banner">
+                      <IconAlert size={14} />
+                      <span>
+                        该仓库体积较大（约 {(repoInfo.repoSizeKb / 1024).toFixed(0)} MB），浅克隆可能需要较长时间。
+                      </span>
+                    </div>
+                  )}
+
+                <div className="state-actions">
+                  {uiError.code === "repo_needs_clone" ? (
+                    <>
+                      <button
+                        className="btn btn-primary"
+                        type="button"
+                        onClick={() => void handleCloneAndAnalyze()}
+                      >
+                        <IconRepo size={12} /> 一键浅克隆并分析
+                      </button>
+                      <button
+                        className="btn"
+                        type="button"
+                        onClick={() => handleRetryLast({ repoModePreference: "issue_only" })}
+                      >
+                        仅基于 Issue 分析
+                      </button>
+                    </>
+                  ) : uiError.code === "readonly_unverified" ? (
+                    <>
+                      <button
+                        className="btn btn-primary"
+                        type="button"
+                        onClick={() => setView("settings")}
+                      >
+                        切换已验证 Agent
+                      </button>
+                      <button
+                        className="btn"
+                        type="button"
+                        onClick={() => handleRetryLast({ allowUnverifiedReadOnly: true })}
+                      >
+                        仍继续运行（受快照隔离保护）
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        className="btn btn-primary"
+                        type="button"
+                        onClick={() => handleRetryLast()}
+                      >
+                        <IconSync size={12} /> 重试分析
+                      </button>
+                      {uiError.code === "agent_auth_required" && (
+                        <button className="btn" type="button" onClick={() => setView("settings")}>
+                          切换其他 Agent
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {connState === "connected" &&
+              parsedIssue &&
+              !session &&
+              !progress &&
+              !cloning &&
+              !uiError && (
+                <div className="state-card">
+                  <div className="state-title">
+                    <IconIssueOpened size={14} /> 准备分析 {parsedIssue.key}
+                  </div>
+                  <p className="state-desc">
+                    将通过 <strong>{health?.selectedAgentId}</strong> 读取 Issue 正文与近期评论，
+                    {repoInfo?.status === "local_hit"
+                      ? `并挂载本地仓库只读快照（${repoInfo.selectedPath}）。`
+                      : repoInfo?.status === "cached_clone"
+                        ? "并挂载已缓存的浅克隆只读快照。"
+                        : "并自动定位对应代码仓库。"}
+                  </p>
+                  <div className="state-actions">
+                    <button
+                      className="btn btn-primary"
+                      type="button"
+                      onClick={() =>
+                        settings &&
+                        void runAnalysis({
+                          url: activeUrl,
+                          tabId: activeTabId,
+                          cfg: settings,
+                          existingSession: null,
+                          supplement: null,
+                        })
+                      }
+                    >
+                      生成处理建议
+                    </button>
+                    <button
+                      className="btn"
+                      type="button"
+                      onClick={() =>
+                        settings &&
+                        void runAnalysis({
+                          url: activeUrl,
+                          tabId: activeTabId,
+                          cfg: settings,
+                          existingSession: null,
+                          supplement: null,
+                          repoModePreference: "issue_only",
+                        })
+                      }
+                    >
+                      仅 Issue 模式
+                    </button>
+                  </div>
+                </div>
+              )}
+
+            {progress && (
+              <>
+                <div className="progress-strip">
+                  <span className="progress-text">
+                    {progress.stageMessage}
+                    {progress.filesReadCount > 0 ? ` · ${progress.filesReadCount} 文件` : ""}
+                    {` · ${elapsedSec}s`}
+                  </span>
+                  <button
+                    className="btn btn-xs btn-danger"
+                    type="button"
+                    onClick={() => void handleCancelAnalysis()}
+                  >
+                    取消
+                  </button>
+                </div>
+
+                {progress.candidates.length > 0 && (
+                  <div className="card">
+                    <div className="section-title" style={{ marginBottom: 6 }}>
+                      <IconFileCode size={12} /> 预检索候选文件（{progress.candidates.length}）
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                      {progress.candidates.slice(0, 8).map((c) => (
+                        <span
+                          key={c.path}
+                          className="code-chip"
+                          title={c.matchedTerms.join(", ")}
+                        >
+                          {c.path}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {!currentVersion && (
+                  <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    <div className="skeleton-block" style={{ width: "35%" }} />
+                    <div className="skeleton-block" style={{ width: "95%" }} />
+                    <div className="skeleton-block" style={{ width: "80%" }} />
+                    <div className="skeleton-block" style={{ width: "45%", marginTop: 8 }} />
+                    <div className="skeleton-block" style={{ width: "100%", height: 34 }} />
+                    <div className="skeleton-block" style={{ width: "100%", height: 34 }} />
+                  </div>
+                )}
+              </>
+            )}
+
+            {currentVersion && session && (
+              <>
+                {currentVersion.result.untrustedWarning && (
+                  <div className="warning-banner">
+                    <IconAlert size={14} />
+                    <span>{currentVersion.result.untrustedWarning}</span>
+                  </div>
+                )}
+
+                <div className="section-header" style={{ marginBottom: 0 }}>
+                  <a
+                    href={session.issueSnapshot.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                      fontSize: 12,
+                      fontWeight: 600,
+                      minWidth: 0,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    <span>
+                      {session.issueSnapshot.title} (#{session.issueSnapshot.number})
+                    </span>
+                    <IconExternalLink size={11} />
+                  </a>
+
+                  <div className="menu-wrap">
+                    <button
+                      className="btn btn-xs"
+                      type="button"
+                      onClick={() => setVersionMenuOpen((v) => !v)}
+                    >
+                      v{currentVersion.version}
+                      <IconChevronDown size={11} />
+                    </button>
+                    {versionMenuOpen && (
+                      <div className="menu-popover top-anchor">
+                        {session.versions.map((ver, idx) => (
+                          <button
+                            key={ver.version}
+                            type="button"
+                            className={`menu-item ${ver.version === currentVersion.version ? "active" : ""}`}
+                            onClick={() => {
+                              setViewingVersionIdx(idx);
+                              setVersionMenuOpen(false);
+                            }}
+                          >
+                            <strong>
+                              v{ver.version} {ver.supplement ? "· 补充更新" : "· 初始分析"}
+                            </strong>
+                            <span className="menu-sub">
+                              {ver.supplement ?? new Date(ver.createdAt).toLocaleTimeString()}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {currentVersion.result.changeNote && (
+                  <div className="change-banner">
+                    <div>
+                      <strong>本次调整：</strong>
+                      {currentVersion.result.changeNote}
+                    </div>
+                  </div>
+                )}
+
+                <section className="card">
+                  <div className="section-header">
+                    <span className="section-title">问题摘要</span>
+                  </div>
+                  <p className="summary-text">{currentVersion.result.summary}</p>
+                </section>
+
+                <section>
+                  <div className="section-header">
+                    <span className="section-title">
+                      建议处理步骤（{currentVersion.result.steps.length}）
+                    </span>
+                  </div>
+                  <div className="step-list">
+                    {currentVersion.result.steps.map((step, idx) => {
+                      const cls =
+                        step.change === "added"
+                          ? "is-added"
+                          : step.change === "modified"
+                            ? "is-modified"
+                            : "";
+                      const showPrev = Boolean(expandedPrevSteps[step.id]);
+                      return (
+                        <div key={step.id} className={`step-card ${cls}`}>
+                          <div className="step-head">
+                            <span className="step-num">{idx + 1}</span>
+                            <div className="step-body">{step.text}</div>
+                            {step.change === "added" && (
+                              <span className="badge badge-added">新增</span>
+                            )}
+                            {step.change === "modified" && (
+                              <span className="badge badge-modified">已调整</span>
+                            )}
+                          </div>
+
+                          {step.reason &&
+                            (step.change === "added" || step.change === "modified") && (
+                              <div className="step-reason">因补充：{step.reason}</div>
+                            )}
+
+                          {step.change === "modified" && step.previousText && (
+                            <>
+                              <button
+                                type="button"
+                                className="diff-prev-toggle"
+                                onClick={() =>
+                                  setExpandedPrevSteps((prev) => ({
+                                    ...prev,
+                                    [step.id]: !prev[step.id],
+                                  }))
+                                }
+                              >
+                                {showPrev ? "收起调整前原文" : "查看调整前原文"}
+                              </button>
+                              {showPrev && <div className="diff-prev-box">{step.previousText}</div>}
+                            </>
+                          )}
+
+                          {step.codeRefs.length > 0 && (
+                            <div className="code-refs">
+                              {step.codeRefs.map((ref, rIdx) => {
+                                const label = ref.line ? `${ref.path}:${ref.line}` : ref.path;
+                                if (ref.githubUrl && ref.verified !== false) {
+                                  return (
+                                    <a
+                                      key={`${ref.path}-${rIdx}`}
+                                      className="code-chip"
+                                      href={ref.githubUrl}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      title={`在 GitHub 打开 ${label}`}
+                                    >
+                                      <IconFileCode size={11} />
+                                      <span>{label}</span>
+                                    </a>
+                                  );
+                                }
+                                return (
+                                  <span
+                                    key={`${ref.path}-${rIdx}`}
+                                    className={`code-chip ${ref.verified === false ? "unverified" : ""}`}
+                                    title={
+                                      ref.verified === false
+                                        ? "该路径或行号未在快照中验证通过"
+                                        : "已验证存在于本地快照（非远端 commit，无 GitHub 外链）"
+                                    }
+                                  >
+                                    <IconFileCode size={11} />
+                                    <span>
+                                      {label}
+                                      {ref.verified === false ? " (未验证)" : ""}
+                                    </span>
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+
+                    {currentVersion.result.removedSteps.map((rem) => (
+                      <div key={rem.id} className="step-card is-removed">
+                        <div className="step-head">
+                          <span className="step-num">-</span>
+                          <div className="step-body step-removed-text">{rem.text}</div>
+                          <span className="badge badge-removed">已移除</span>
+                        </div>
+                        {rem.reason && <div className="step-reason">原因：{rem.reason}</div>}
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
+                <section>
+                  {(() => {
+                    const openQs = currentVersion.result.openQuestions.filter(
+                      (q) => q.status === "open",
+                    );
+                    const resolvedQs = currentVersion.result.openQuestions.filter(
+                      (q) => q.status === "resolved",
+                    );
+                    return (
+                      <>
+                        <div className="section-header">
+                          <span className="section-title">待澄清信息（{openQs.length}）</span>
+                        </div>
+
+                        {openQs.length === 0 ? (
+                          <div className="card" style={{ color: "var(--fg-muted)", fontSize: 12 }}>
+                            当前没有剩余待澄清信息。
+                          </div>
+                        ) : (
+                          <div className="question-list">
+                            {openQs.map((q) => (
+                              <div key={q.id} className="question-card">
+                                <div className="question-top">
+                                  <span className="question-text">{q.question}</span>
+                                  <button
+                                    type="button"
+                                    className="btn btn-xs"
+                                    onClick={() => handlePrefillQuestion(q.question)}
+                                  >
+                                    <IconReply size={11} /> 补充这条
+                                  </button>
+                                </div>
+                                {q.whyItMatters && (
+                                  <div className="question-why">影响：{q.whyItMatters}</div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {resolvedQs.length > 0 && (
+                          <div style={{ marginTop: 6 }}>
+                            <button
+                              type="button"
+                              className="resolved-toggle"
+                              onClick={() => setResolvedExpanded((v) => !v)}
+                            >
+                              {resolvedExpanded ? (
+                                <IconChevronDown size={12} />
+                              ) : (
+                                <IconChevronRight size={12} />
+                              )}
+                              <span>已澄清 {resolvedQs.length}</span>
+                            </button>
+                            {resolvedExpanded && (
+                              <div className="question-list" style={{ marginTop: 4 }}>
+                                {resolvedQs.map((q) => (
+                                  <div key={q.id} className="resolved-card">
+                                    <div className="resolved-q">{q.question}</div>
+                                    <div style={{ marginTop: 3, color: "var(--success-fg)" }}>
+                                      <IconCheck size={11} />{" "}
+                                      {q.resolvedBy ?? "已由补充背景澄清"}
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
+                </section>
+              </>
+            )}
+          </main>
+
+          {connState === "connected" && session && currentVersion && (
+            <footer className="composer">
+              <div className="composer-row">
+                <textarea
+                  ref={composerRef}
+                  className="composer-input"
+                  rows={
+                    composerFocused ||
+                    supplementText.includes("\n") ||
+                    supplementText.length > 42
+                      ? 3
+                      : 1
+                  }
+                  placeholder="补充一句会影响方案的背景..."
+                  value={supplementText}
+                  disabled={Boolean(progress)}
+                  onFocus={() => setComposerFocused(true)}
+                  onBlur={() => {
+                    if (!supplementText.trim()) setComposerFocused(false);
+                  }}
+                  onChange={(e) => setSupplementText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      handleSubmitSupplement();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={!supplementText.trim() || Boolean(progress)}
+                  onClick={handleSubmitSupplement}
+                >
+                  更新建议
+                </button>
+              </div>
+              <div className="composer-tools">
+                <span>Cmd/Ctrl + Enter 提交</span>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => void handleCopyMarkdown()}
+                  >
+                    <IconCopy size={11} /> {copiedFlag ? "已复制" : "复制 Markdown"}
+                  </button>
+                  <div className="menu-wrap">
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title="更多操作"
+                      onClick={() => setMoreMenuOpen((v) => !v)}
+                    >
+                      <IconKebab size={13} />
+                    </button>
+                    {moreMenuOpen && (
+                      <div className="menu-popover">
+                        <button
+                          type="button"
+                          className="menu-item"
+                          disabled={Boolean(progress)}
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            if (!settings) return;
+                            void runAnalysis({
+                              url: activeUrl,
+                              tabId: activeTabId,
+                              cfg: settings,
+                              existingSession: null,
+                              supplement: null,
+                              forceFreshSnapshot: true,
+                            });
+                          }}
+                        >
+                          重新分析（覆盖为新 v1）
+                        </button>
+                        <button
+                          type="button"
+                          className="menu-item"
+                          disabled={Boolean(progress)}
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            if (!settings) return;
+                            void runAnalysis({
+                              url: activeUrl,
+                              tabId: activeTabId,
+                              cfg: settings,
+                              existingSession: null,
+                              supplement: null,
+                              repoModePreference: "issue_only",
+                              forceFreshSnapshot: true,
+                            });
+                          }}
+                        >
+                          以仅 Issue 模式重新分析
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </footer>
+          )}
+        </>
+      )}
+    </div>
+  );
+};

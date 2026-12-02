@@ -1,0 +1,786 @@
+import fs from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { agent, methods, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
+import { FIXED_EXTENSION_ID, type IssueSnapshot } from "@issue-advisor/shared";
+import { decideReadOnlyPermission } from "../acp-client.js";
+import type { BridgeConfigFile } from "../config.js";
+import { runPresearch } from "../presearch.js";
+import {
+  RepoResolver,
+  normalizeGitHubRemoteUrl,
+  parseGitConfigRemotes,
+  prepareIsolatedSnapshot,
+  verifySnapshotClean,
+} from "../repo.js";
+import { startBridgeServer, type BridgeServerHandle } from "../server.js";
+import { verifyAndEnrichResult } from "../verify.js";
+
+const execFileAsync = promisify(execFile);
+
+async function createSampleGitRepo(dir: string): Promise<string> {
+  await fs.mkdir(path.join(dir, "src/auth"), { recursive: true });
+  await fs.writeFile(
+    path.join(dir, "README.md"),
+    "# Sample Auth App\nHandles session storage and login endpoints.\n",
+  );
+  await fs.writeFile(
+    path.join(dir, "src/auth/session.ts"),
+    [
+      "export const sessions = new Map<string, string>();",
+      "export function getSession(id: string) {",
+      "  const val = sessions.get(id);",
+      "  if (!val) throw new Error('SessionNotFoundError');",
+      "  return val;",
+      "}",
+    ].join("\n") + "\n",
+  );
+  await fs.writeFile(path.join(dir, "src/a..b.ts"), "export const ok = true;\n");
+  await execFileAsync("git", ["init", "-b", "main"], { cwd: dir });
+  await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+  await execFileAsync("git", ["config", "user.name", "Test"], { cwd: dir });
+  await execFileAsync("git", ["remote", "add", "origin", "git@github.com:forkuser/sample-app.git"], {
+    cwd: dir,
+  });
+  await execFileAsync(
+    "git",
+    ["remote", "add", "upstream", "https://github.com/acme/sample-app.git"],
+    { cwd: dir },
+  );
+  await execFileAsync("git", ["add", "."], { cwd: dir });
+  await execFileAsync("git", ["commit", "-m", "initial"], { cwd: dir });
+  const { stdout } = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: dir });
+  const sha = stdout.trim();
+  // Create upstream remote ref pointing to this commit so remoteVerified=true
+  await execFileAsync("git", ["update-ref", "refs/remotes/upstream/main", sha], { cwd: dir });
+  await execFileAsync(
+    "git",
+    ["symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/main"],
+    { cwd: dir },
+  );
+  return sha;
+}
+
+async function parseSseEvents(response: Response): Promise<Array<{ event: string; data: unknown }>> {
+  const text = await response.text();
+  const events: Array<{ event: string; data: unknown }> = [];
+  for (const block of text.split(/\n\n+/)) {
+    const trimmed = block.trim();
+    if (!trimmed) continue;
+    let eventName = "message";
+    let dataStr = "";
+    for (const line of trimmed.split("\n")) {
+      if (line.startsWith("event:")) eventName = line.slice(6).trim();
+      if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+    }
+    if (dataStr) {
+      events.push({ event: eventName, data: JSON.parse(dataStr) });
+    }
+  }
+  return events;
+}
+
+function makeIssue(number: number, keySuffix = ""): IssueSnapshot {
+  return {
+    key: `acme/sample-app#${number}${keySuffix}`,
+    owner: "acme",
+    repo: "sample-app",
+    number,
+    url: `https://github.com/acme/sample-app/issues/${number}`,
+    title: `Login throws SessionNotFoundError #${number}`,
+    body: "Seeing `SessionNotFoundError` in `src/auth/session.ts`.",
+    labels: ["bug"],
+    comments: [],
+    source: "gh",
+    truncated: false,
+    capturedAt: new Date().toISOString(),
+  };
+}
+
+describe("Bridge unit tests", () => {
+  let tmpRoot: string;
+  let prevHome: string | undefined;
+
+  beforeEach(async () => {
+    tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "issue-advisor-bridge-test-"));
+    prevHome = process.env.ISSUE_ADVISOR_HOME;
+    process.env.ISSUE_ADVISOR_HOME = path.join(tmpRoot, "advisor-home");
+  });
+
+  afterEach(async () => {
+    if (prevHome === undefined) {
+      delete process.env.ISSUE_ADVISOR_HOME;
+    } else {
+      process.env.ISSUE_ADVISOR_HOME = prevHome;
+    }
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("normalizes SSH/HTTPS GitHub remote URLs and resolves fork upstream SHA over origin (M5)", async () => {
+    expect(normalizeGitHubRemoteUrl("git@github.com:Acme/Web-App.git")?.slug).toBe("acme/web-app");
+    expect(normalizeGitHubRemoteUrl("https://github.com/Acme/Web-App/")?.slug).toBe("acme/web-app");
+    expect(normalizeGitHubRemoteUrl("https://gitlab.com/acme/web-app.git")).toBeNull();
+
+    const parsed = parseGitConfigRemotes(`
+[remote "origin"]
+  url = git@github.com:forkuser/sample-app.git
+[remote "upstream"]
+  url = https://github.com/acme/sample-app.git
+`);
+    expect(parsed).toHaveLength(2);
+
+    const workspaceDir = path.join(tmpRoot, "workspace");
+    const repoDir = path.join(workspaceDir, "sample-app");
+    const upstreamSha = await createSampleGitRepo(repoDir);
+
+    // Add an extra fork-only commit on origin/main
+    await fs.writeFile(path.join(repoDir, "fork-only.txt"), "fork change\n");
+    await execFileAsync("git", ["add", "fork-only.txt"], { cwd: repoDir });
+    await execFileAsync("git", ["commit", "-m", "fork commit"], { cwd: repoDir });
+    const { stdout: forkShaOut } = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repoDir });
+    const forkSha = forkShaOut.trim();
+    await execFileAsync("git", ["update-ref", "refs/remotes/origin/main", forkSha], { cwd: repoDir });
+    await execFileAsync(
+      "git",
+      ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+      { cwd: repoDir },
+    );
+
+    const resolver = new RepoResolver();
+    const cfg: BridgeConfigFile = {
+      port: 0,
+      selectedAgentId: "opencode",
+      scanRoots: [workspaceDir],
+      repoOverrides: {},
+      customAgents: {},
+      initialTimeoutMs: 10_000,
+      followUpTimeoutMs: 10_000,
+    };
+
+    const res = await resolver.resolve("acme", "sample-app", cfg);
+    expect(res.status).toBe("local_hit");
+    expect(res.candidates[0]?.remoteName).toBe("upstream");
+
+    // Snapshot MUST pick upstreamSha, NOT forkSha!
+    const snap = await prepareIsolatedSnapshot({
+      owner: "acme",
+      repo: "sample-app",
+      issueNumber: 10,
+      sourcePath: res.candidates[0]!.path,
+      mode: "local_snapshot",
+      remoteName: res.candidates[0]!.remoteName,
+    });
+    expect(snap.commitSha).toBe(upstreamSha);
+    expect(snap.remoteVerified).toBe(true);
+  });
+
+  it("isolates snapshots per issue and detects untracked/ignored dirty files (H2, M4)", async () => {
+    const repoDir = path.join(tmpRoot, "live-repo");
+    const sha = await createSampleGitRepo(repoDir);
+    await fs.writeFile(path.join(repoDir, ".gitignore"), "*.ignored\n");
+    await execFileAsync("git", ["add", ".gitignore"], { cwd: repoDir });
+    await execFileAsync("git", ["commit", "-m", "add gitignore"], { cwd: repoDir });
+    const { stdout: newSha } = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repoDir });
+    await execFileAsync("git", ["update-ref", "refs/remotes/upstream/main", newSha.trim()], {
+      cwd: repoDir,
+    });
+
+    await fs.writeFile(path.join(repoDir, "UNCOMMITTED.txt"), "secret draft\n");
+
+    const ctx1 = await prepareIsolatedSnapshot({
+      owner: "acme",
+      repo: "sample-app",
+      issueNumber: 1,
+      sourcePath: repoDir,
+      mode: "local_snapshot",
+      remoteName: "upstream",
+    });
+    const ctx2 = await prepareIsolatedSnapshot({
+      owner: "acme",
+      repo: "sample-app",
+      issueNumber: 2,
+      sourcePath: repoDir,
+      mode: "local_snapshot",
+      remoteName: "upstream",
+    });
+
+    expect(ctx1.snapshotPath).not.toBe(ctx2.snapshotPath);
+    expect(ctx1.commitSha).not.toBe(sha);
+    await expect(fs.stat(path.join(ctx1.snapshotPath!, "UNCOMMITTED.txt"))).rejects.toThrow();
+
+    // Writing an ignored file into snapshot 1 must still be caught by verifySnapshotClean (M4)
+    await fs.writeFile(path.join(ctx1.snapshotPath!, "secret.ignored"), "dirty");
+    expect((await verifySnapshotClean(ctx1.snapshotPath!)).clean).toBe(false);
+    // Snapshot 2 stays completely clean
+    expect((await verifySnapshotClean(ctx2.snapshotPath!)).clean).toBe(true);
+  });
+
+  it("verifies real code refs including filenames with `..`, blocks traversal, and respects remoteVerified", async () => {
+    const repoDir = path.join(tmpRoot, "verify-repo");
+    const sha = await createSampleGitRepo(repoDir);
+    const ctx = await prepareIsolatedSnapshot({
+      owner: "acme",
+      repo: "sample-app",
+      issueNumber: 3,
+      sourcePath: repoDir,
+      mode: "local_snapshot",
+      remoteName: "upstream",
+    });
+
+    const verified = await verifyAndEnrichResult(
+      {
+        summary: "ok",
+        referencedFiles: [{ path: "does/not/exist.ts", note: "hallucinated" }],
+        steps: [
+          {
+            id: "step-1",
+            text: "check session",
+            codeRefs: [
+              { path: "src/auth/session.ts", line: 4 },
+              { path: "src/a..b.ts", line: 1 },
+              { path: "src/auth/session.ts", line: 999 },
+              { path: "../etc/passwd", line: 1 },
+            ],
+          },
+        ],
+        removedSteps: [],
+        openQuestions: [],
+        changeNote: null,
+      },
+      ctx,
+      [path.join(ctx.snapshotPath!, "src/auth/session.ts")],
+    );
+
+    const refs = verified.steps[0]!.codeRefs;
+    expect(refs[0]?.verified).toBe(true);
+    expect(refs[0]?.githubUrl).toBe(
+      `https://github.com/acme/sample-app/blob/${sha}/src/auth/session.ts#L4`,
+    );
+    expect(refs[1]?.verified).toBe(true);
+    expect(refs[1]?.githubUrl).toContain("src/a..b.ts#L1");
+    expect(refs[2]?.verified).toBe(false);
+    expect(refs[3]?.verified).toBe(false);
+
+    // When remoteVerified is false, verified stays true but githubUrl is omitted
+    const unverifiedRemote = await verifyAndEnrichResult(
+      {
+        summary: "ok",
+        referencedFiles: [],
+        steps: [{ id: "step-1", text: "x", codeRefs: [{ path: "src/auth/session.ts", line: 1 }] }],
+        removedSteps: [],
+        openQuestions: [],
+        changeNote: null,
+      },
+      { ...ctx, remoteVerified: false },
+      [],
+    );
+    expect(unverifiedRemote.steps[0]?.codeRefs[0]?.verified).toBe(true);
+    expect(unverifiedRemote.steps[0]?.codeRefs[0]?.githubUrl).toBeUndefined();
+  });
+
+  it("enforces default-deny read-only permission callback including out-of-snapshot reads (H4)", async () => {
+    const snapDir = path.join(tmpRoot, "snap-guard");
+    await fs.mkdir(snapDir, { recursive: true });
+    await fs.writeFile(path.join(snapDir, "ok.ts"), "export {};\n");
+    const outsideFile = path.join(tmpRoot, "secret.env");
+    await fs.writeFile(outsideFile, "SECRET=1\n");
+    const snapReal = await fs.realpath(snapDir);
+
+    const options = [
+      { optionId: "allow-1", name: "Allow", kind: "allow_once" as const },
+      { optionId: "deny-1", name: "Reject", kind: "reject_once" as const },
+    ];
+
+    const allowInside = decideReadOnlyPermission(
+      {
+        sessionId: "s1",
+        toolCall: {
+          toolCallId: "t1",
+          title: "Read inside",
+          kind: "read",
+          locations: [{ path: path.join(snapDir, "ok.ts") }],
+        },
+        options,
+      },
+      { snapshotPath: snapDir, snapshotRealPath: snapReal },
+    );
+    expect(allowInside.outcome).toEqual({ outcome: "selected", optionId: "allow-1" });
+
+    // H4: read outside snapshot MUST be denied!
+    const denyOutside = decideReadOnlyPermission(
+      {
+        sessionId: "s1",
+        toolCall: {
+          toolCallId: "t-out",
+          title: "Read outside",
+          kind: "read",
+          locations: [{ path: outsideFile }],
+        },
+        options,
+      },
+      { snapshotPath: snapDir, snapshotRealPath: snapReal },
+    );
+    expect(denyOutside.outcome).toEqual({ outcome: "selected", optionId: "deny-1" });
+
+    for (const dangerousKind of ["edit", "delete", "execute", "fetch", "other", undefined] as const) {
+      const resp = decideReadOnlyPermission({
+        sessionId: "s1",
+        toolCall: { toolCallId: "t2", title: "Danger", kind: dangerousKind },
+        options,
+      });
+      expect(resp.outcome).toEqual({ outcome: "selected", optionId: "deny-1" });
+    }
+  });
+
+  it("presearches candidate files from issue terms", async () => {
+    const repoDir = path.join(tmpRoot, "presearch-repo");
+    await createSampleGitRepo(repoDir);
+    const res = await runPresearch(repoDir, makeIssue(1));
+    expect(res.candidates[0]?.path).toBe("src/auth/session.ts");
+    expect(res.topLevelEntries).toContain("README.md");
+    expect(res.readmeExcerpt).toContain("Sample Auth App");
+  });
+});
+
+describe("Bridge end-to-end with Mock ACP Server", () => {
+  let tmpRoot: string;
+  let prevHome: string | undefined;
+  let handle: BridgeServerHandle | null = null;
+
+  beforeEach(async () => {
+    tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "issue-advisor-e2e-test-"));
+    prevHome = process.env.ISSUE_ADVISOR_HOME;
+    process.env.ISSUE_ADVISOR_HOME = path.join(tmpRoot, "advisor-home");
+  });
+
+  afterEach(async () => {
+    if (handle) {
+      await handle.close();
+      handle = null;
+    }
+    if (prevHome === undefined) {
+      delete process.env.ISSUE_ADVISOR_HOME;
+    } else {
+      process.env.ISSUE_ADVISOR_HOME = prevHome;
+    }
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("enforces security matrix (no Origin, Origin: null, bad Host), single-flight join, auto-repair, session reuse, and dirty snapshot detection", async () => {
+    const workspaceDir = path.join(tmpRoot, "workspace");
+    const repoDir = path.join(workspaceDir, "sample-app");
+    await createSampleGitRepo(repoDir);
+
+    let sessionCounter = 0;
+    let promptCounter = 0;
+    let shouldDirtySnapshotOnNextPrompt = false;
+    let lastCwd = "";
+    const permissionDecisions: string[] = [];
+
+    const mockAgent = agent({ name: "mock-acp-agent" })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: PROTOCOL_VERSION,
+        agentCapabilities: {},
+        agentInfo: { name: "MockAgent", version: "1.0.0" },
+      }))
+      .onRequest(methods.agent.session.new, ({ params }) => {
+        sessionCounter++;
+        lastCwd = params.cwd;
+        return {
+          sessionId: `mock-sess-${sessionCounter}`,
+          configOptions: [
+            {
+              id: "mode",
+              name: "Mode",
+              category: "mode",
+              type: "select",
+              currentValue: "build",
+              options: [
+                { value: "build", name: "Build" },
+                { value: "plan", name: "Plan" },
+              ],
+            },
+          ],
+        };
+      })
+      .onRequest(methods.agent.session.setConfigOption, ({ params }) => ({
+        configOptions: [
+          {
+            id: "mode",
+            name: "Mode",
+            category: "mode",
+            type: "select",
+            currentValue: String(params.value),
+            options: [
+              { value: "build", name: "Build" },
+              { value: "plan", name: "Plan" },
+            ],
+          },
+        ],
+      }))
+      .onRequest(methods.agent.session.prompt, async ({ params, client: clientCtx }) => {
+        promptCounter++;
+        // Small delay on prompt 1 so concurrent subscriber joins cleanly
+        if (promptCounter === 1) {
+          await new Promise((r) => setTimeout(r, 80));
+          const execPerm = await clientCtx.request(methods.client.session.requestPermission, {
+            sessionId: params.sessionId,
+            toolCall: { toolCallId: "tc-exec", title: "Run shell", kind: "execute" },
+            options: [
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          });
+          permissionDecisions.push(
+            execPerm.outcome.outcome === "selected" ? execPerm.outcome.optionId : "cancelled",
+          );
+
+          await clientCtx.notify(methods.client.session.update, {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "tc-read-1",
+              title: "Read src/auth/session.ts",
+              kind: "read",
+              locations: [{ path: path.join(lastCwd, "src/auth/session.ts"), line: 1 }],
+            },
+          });
+
+          await clientCtx.notify(methods.client.session.update, {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Sorry, not valid JSON yet" },
+            },
+          });
+          return { stopReason: "end_turn" };
+        }
+
+        if (promptCounter === 2) {
+          const v1Json = JSON.stringify({
+            summary: "getSession 在内存 Map 未命中时直接抛 SessionNotFoundError。",
+            referencedFiles: [{ path: "src/auth/session.ts", note: "内存 Session Map" }],
+            steps: [
+              { id: "step-1", text: "检查单机重启导致的内存丢失", codeRefs: [{ path: "src/auth/session.ts", line: 1 }] },
+              { id: "step-2", text: "检查 getSession 未命中时的异常处理", codeRefs: [{ path: "src/auth/session.ts", line: 4 }] },
+            ],
+            removedSteps: [],
+            openQuestions: [
+              { id: "q-1", question: "是否运行在多副本集群？", whyItMatters: "多副本下内存 Map 无法跨实例共享", status: "open", resolvedBy: null },
+            ],
+            changeNote: null,
+          });
+          await clientCtx.notify(methods.client.session.update, {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "```json\n" + v1Json + "\n```" },
+            },
+          });
+          return { stopReason: "end_turn" };
+        }
+
+        if (shouldDirtySnapshotOnNextPrompt) {
+          await fs.writeFile(path.join(lastCwd, "sneaky-edit.txt"), "dirty!");
+        }
+        const v2Json = JSON.stringify({
+          summary: "已确认为 k8s 多副本导致内存 Map Session 无法跨 Pod 共享。",
+          referencedFiles: [{ path: "src/auth/session.ts", note: "需改造成 Redis" }],
+          steps: [
+            { id: "step-2", text: "微调文案", codeRefs: [{ path: "src/auth/session.ts", line: 4 }], change: "unchanged", reason: null },
+            { id: "step-99", text: "将内存 Map 替换为 Redis 共享 Session 存储", codeRefs: [{ path: "src/auth/session.ts", line: 1 }], change: "added", reason: "k8s 多副本" },
+          ],
+          removedSteps: [],
+          openQuestions: [
+            { id: "q-1", question: "是否运行在多副本集群？", whyItMatters: "多副本下内存 Map 无法跨实例共享", status: "resolved", resolvedBy: "仅在 k8s 多副本出现" },
+          ],
+          changeNote: "移除单机排查，新增 Redis 共享 Session 改造步骤。",
+        });
+        await clientCtx.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: v2Json } },
+        });
+        return { stopReason: "end_turn" };
+      });
+
+    const token = "a".repeat(64);
+    handle = await startBridgeServer({
+      port: 0,
+      token,
+      config: {
+        port: 0,
+        selectedAgentId: "opencode",
+        scanRoots: [workspaceDir],
+        repoOverrides: {},
+        customAgents: {},
+        initialTimeoutMs: 15_000,
+        followUpTimeoutMs: 15_000,
+      },
+      transportFactory: () => ({ target: mockAgent }),
+    });
+
+    const baseUrl = `http://127.0.0.1:${handle.port}`;
+    const validHeaders = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+      Origin: `chrome-extension://${FIXED_EXTENSION_ID}`,
+    };
+
+    // Security matrix (Test #10)
+    // 1. No Origin + valid token -> 200
+    const noOriginResp = await fetch(`${baseUrl}/api/health`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(noOriginResp.status).toBe(200);
+
+    // 2. Origin: null -> 403
+    const nullOriginResp = await fetch(`${baseUrl}/api/health`, {
+      headers: { Authorization: `Bearer ${token}`, Origin: "null" },
+    });
+    expect(nullOriginResp.status).toBe(403);
+
+    // 3. Host: localhost:<port> -> 403
+    const localhostStatus = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port: handle!.port,
+          path: "/api/health",
+          method: "GET",
+          headers: {
+            Host: `localhost:${handle!.port}`,
+            Authorization: `Bearer ${token}`,
+          },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    expect(localhostStatus).toBe(403);
+
+    // 4. B1 + H2: Concurrent duplicate /api/analyze on the same issue attaches to ONE single run!
+    const issueSnapshot = makeIssue(42);
+    const [r1a, r1b] = await Promise.all([
+      fetch(`${baseUrl}/api/analyze`, {
+        method: "POST",
+        headers: validHeaders,
+        body: JSON.stringify({ issueSnapshot }),
+      }),
+      new Promise<Response>((resolve) =>
+        setTimeout(() => {
+          resolve(
+            fetch(`${baseUrl}/api/analyze`, {
+              method: "POST",
+              headers: validHeaders,
+              body: JSON.stringify({ issueSnapshot }),
+            }),
+          );
+        }, 25),
+      ),
+    ]);
+
+    const [events1a, events1b] = await Promise.all([parseSseEvents(r1a), parseSseEvents(r1b)]);
+    const res1a = events1a.find((e) => e.event === "result")?.data as { runId: string; result: unknown; acpSessionId: string };
+    const res1b = events1b.find((e) => e.event === "result")?.data as { runId: string; result: unknown; acpSessionId: string };
+    expect(res1a).toBeTruthy();
+    expect(res1b).toBeTruthy();
+    // Both subscribers received the exact same runId and only 1 session was created!
+    expect(res1a.runId).toBe(res1b.runId);
+    expect(sessionCounter).toBe(1);
+    expect(permissionDecisions).toEqual(["deny"]);
+
+    // Verify /api/runs/latest carries issueSnapshot for cold-panel recovery (B1)
+    const latestResp = await fetch(
+      `${baseUrl}/api/runs/latest?issueKey=${encodeURIComponent(issueSnapshot.key)}`,
+      { headers: validHeaders },
+    );
+    const latestData = (await latestResp.json()) as {
+      found: boolean;
+      status: string;
+      result: { runId: string; issueSnapshot: IssueSnapshot };
+    };
+    expect(latestData.found).toBe(true);
+    expect(latestData.result.runId).toBe(res1a.runId);
+    expect(latestData.result.issueSnapshot.title).toBe(issueSnapshot.title);
+
+    // Follow-up reuses session & detects dirty snapshot
+    shouldDirtySnapshotOnNextPrompt = true;
+    const r2 = await fetch(`${baseUrl}/api/analyze`, {
+      method: "POST",
+      headers: validHeaders,
+      body: JSON.stringify({
+        issueSnapshot,
+        supplement: "仅在 k8s 多副本出现",
+        previousSupplements: [],
+        previousResult: res1a.result,
+      }),
+    });
+    const events2 = await parseSseEvents(r2);
+    const res2 = events2.find((e) => e.event === "result")?.data as {
+      result: {
+        steps: Array<{ id: string; text: string; change?: string }>;
+        removedSteps: Array<{ id: string }>;
+        untrustedWarning?: string | null;
+      };
+    };
+    expect(sessionCounter).toBe(1);
+    expect(res2.result.steps.find((s) => s.id === "step-2")?.text).toBe(
+      "检查 getSession 未命中时的异常处理",
+    );
+    expect(res2.result.removedSteps[0]?.id).toBe("step-1");
+    expect(res2.result.untrustedWarning).toContain("未预期改动");
+  });
+
+  it("forces timeout when agent ignores cancel and recovers for the next run (H1)", async () => {
+    const workspaceDir = path.join(tmpRoot, "workspace-h1");
+    const repoDir = path.join(workspaceDir, "sample-app");
+    await createSampleGitRepo(repoDir);
+
+    let callNum = 0;
+    const makeMockAgent = () =>
+      agent({ name: "hanging-agent" })
+        .onRequest(methods.agent.initialize, () => ({
+          protocolVersion: PROTOCOL_VERSION,
+          agentCapabilities: {},
+        }))
+        .onRequest(methods.agent.session.new, () => ({
+          sessionId: `s-${++callNum}`,
+          configOptions: [
+            {
+              id: "mode",
+              name: "Mode",
+              category: "mode",
+              type: "select",
+              currentValue: "plan",
+              options: [{ value: "plan", name: "Plan" }],
+            },
+          ],
+        }))
+        .onRequest(methods.agent.session.prompt, async ({ params, client: clientCtx }) => {
+          if (callNum === 1) {
+            // Hang forever ignoring cancel!
+            await new Promise(() => {});
+          }
+          await clientCtx.notify(methods.client.session.update, {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: JSON.stringify({
+                  summary: "recovered after timeout",
+                  referencedFiles: [],
+                  steps: [{ id: "step-1", text: "ok", codeRefs: [] }],
+                  removedSteps: [],
+                  openQuestions: [],
+                  changeNote: null,
+                }),
+              },
+            },
+          });
+          return { stopReason: "end_turn" };
+        });
+
+    const token = "c".repeat(64);
+    handle = await startBridgeServer({
+      port: 0,
+      token,
+      cancelGraceMs: 80,
+      config: {
+        port: 0,
+        selectedAgentId: "opencode",
+        scanRoots: [workspaceDir],
+        repoOverrides: {},
+        customAgents: {},
+        initialTimeoutMs: 120,
+        followUpTimeoutMs: 5000,
+      },
+      transportFactory: () => ({ target: makeMockAgent() }),
+    });
+
+    const baseUrl = `http://127.0.0.1:${handle.port}`;
+    const headers = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+      Origin: `chrome-extension://${FIXED_EXTENSION_ID}`,
+    };
+
+    // First call times out despite agent ignoring cancel
+    const r1 = await fetch(`${baseUrl}/api/analyze`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ issueSnapshot: makeIssue(101) }),
+    });
+    const ev1 = await parseSseEvents(r1);
+    const err1 = ev1.find((e) => e.event === "error")?.data as { code: string };
+    expect(err1?.code).toBe("analysis_timeout");
+
+    // Next run succeeds cleanly (busy was cleared & hung process disposed)
+    const r2 = await fetch(`${baseUrl}/api/analyze`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ issueSnapshot: makeIssue(101) }),
+    });
+    const ev2 = await parseSseEvents(r2);
+    const res2 = ev2.find((e) => e.event === "result")?.data as { result: { summary: string } };
+    expect(res2?.result.summary).toBe("recovered after timeout");
+  });
+
+  it("does not abort /api/repo/clone after reading request body, and aborts only on real socket close (M1)", async () => {
+    let cloneAborted = false;
+    let cloneCompleted = false;
+
+    const token = "d".repeat(64);
+    handle = await startBridgeServer({
+      port: 0,
+      token,
+      config: {
+        port: 0,
+        selectedAgentId: "opencode",
+        scanRoots: [],
+        repoOverrides: {},
+        customAgents: {},
+        initialTimeoutMs: 5000,
+        followUpTimeoutMs: 5000,
+      },
+      cloneFn: async ({ signal, onProgress }) => {
+        onProgress?.("cloning 50%");
+        await new Promise<void>((resolve, reject) => {
+          const t = setTimeout(() => {
+            cloneCompleted = true;
+            resolve();
+          }, 120);
+          signal?.addEventListener("abort", () => {
+            clearTimeout(t);
+            cloneAborted = true;
+            reject(new Error("Clone cancelled"));
+          });
+        });
+        return { cachedPath: "/tmp/fake", branch: "main" };
+      },
+    });
+
+    const baseUrl = `http://127.0.0.1:${handle.port}`;
+    const resp = await fetch(`${baseUrl}/api/repo/clone`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        Origin: `chrome-extension://${FIXED_EXTENSION_ID}`,
+      },
+      body: JSON.stringify({ owner: "acme", repo: "sample-app" }),
+    });
+    const events = await parseSseEvents(resp);
+    expect(cloneAborted).toBe(false);
+    expect(cloneCompleted).toBe(true);
+    expect(events.some((e) => e.event === "done")).toBe(true);
+  });
+});

@@ -1,0 +1,7 @@
+node_modules/
+.worktrees/
+dist/
+.output/
+.wxt/
+*.tsbuildinfo
+.DS_Store

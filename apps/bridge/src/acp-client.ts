@@ -1,0 +1,875 @@
+import fs from "node:fs";
+import fsPromises from "node:fs/promises";
+import path from "node:path";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { Readable, Writable } from "node:stream";
+import {
+  client,
+  methods,
+  ndJsonStream,
+  PROTOCOL_VERSION,
+  type AgentApp,
+  type ClientConnection,
+  type NewSessionResponse,
+  type RequestPermissionRequest,
+  type RequestPermissionResponse,
+  type SessionNotification,
+  type SessionUpdate,
+} from "@agentclientprotocol/sdk";
+import {
+  buildRepairPrompt,
+  parseAnalysisResult,
+  type AnalysisResult,
+  type AnalyzeErrorCode,
+} from "@issue-advisor/shared";
+import { getEmptyCwdDir, type AgentRuntimeSpec } from "./config.js";
+
+const READ_ONLY_TOOL_KINDS = new Set(["read", "search", "think"]);
+const IDLE_TTL_MS = 15 * 60 * 1000;
+const DEFAULT_CANCEL_GRACE_MS = 10_000;
+
+export class BridgeAcpError extends Error {
+  constructor(
+    public readonly code: AnalyzeErrorCode,
+    message: string,
+    public readonly hint?: string,
+  ) {
+    super(message);
+    this.name = "BridgeAcpError";
+  }
+}
+
+/**
+ * Checks whether a path reported by an ACP tool call stays strictly inside the
+ * isolated snapshot root (resolving symlinks when possible).
+ */
+export function isPathInsideSnapshot(
+  rawLocationPath: string,
+  snapshotRoot: string,
+  snapshotRealRoot: string,
+): boolean {
+  const cleaned = rawLocationPath.trim();
+  if (!cleaned) return true;
+
+  // Resolve relative paths against snapshotRealRoot
+  const resolvedCandidate = path.isAbsolute(cleaned)
+    ? path.resolve(cleaned)
+    : path.resolve(snapshotRealRoot, cleaned);
+
+  let effectivePath = resolvedCandidate;
+  try {
+    effectivePath = fs.realpathSync(resolvedCandidate);
+  } catch {
+    // Path might not exist yet; check lexical containment against both roots
+    const relOrig = path.relative(snapshotRoot, resolvedCandidate);
+    const relReal = path.relative(snapshotRealRoot, resolvedCandidate);
+    const inOrig = relOrig === "" || (!relOrig.startsWith("..") && !path.isAbsolute(relOrig));
+    const inReal = relReal === "" || (!relReal.startsWith("..") && !path.isAbsolute(relReal));
+    return inOrig || inReal;
+  }
+
+  return (
+    effectivePath === snapshotRealRoot ||
+    effectivePath.startsWith(`${snapshotRealRoot}${path.sep}`)
+  );
+}
+
+export interface PermissionDecisionOptions {
+  aborted?: boolean;
+  snapshotPath?: string;
+  snapshotRealPath?: string;
+}
+
+/**
+ * Default-deny ACP permission decision (H4):
+ * - Only explicitly allow `read`, `search`, `think` AND ONLY when every reported
+ *   toolCall location stays inside the isolated snapshot directory.
+ * - Reject everything else (`edit`, `delete`, `move`, `execute`, `fetch`, `other`,
+ *   missing kind, or any out-of-snapshot path) by dynamically selecting `reject_*`.
+ * - If aborted/cancelled, return `{ outcome: "cancelled" }` per ACP spec.
+ */
+export function decideReadOnlyPermission(
+  params: RequestPermissionRequest,
+  opts: PermissionDecisionOptions | boolean = {},
+): RequestPermissionResponse {
+  const normalizedOpts: PermissionDecisionOptions =
+    typeof opts === "boolean" ? { aborted: opts } : opts;
+
+  if (normalizedOpts.aborted) {
+    return { outcome: { outcome: "cancelled" } };
+  }
+
+  const kind = params.toolCall?.kind;
+  const options = params.options ?? [];
+
+  const rejectResponse = (): RequestPermissionResponse => {
+    const rejectOpt =
+      options.find((o) => o.kind === "reject_once") ??
+      options.find((o) => o.kind === "reject_always");
+    if (rejectOpt) {
+      return {
+        outcome: {
+          outcome: "selected",
+          optionId: rejectOpt.optionId,
+        },
+      };
+    }
+    return { outcome: { outcome: "cancelled" } };
+  };
+
+  if (kind && READ_ONLY_TOOL_KINDS.has(kind)) {
+    // H4: verify every reported location is inside the snapshot root
+    const locs = params.toolCall?.locations;
+    if (
+      Array.isArray(locs) &&
+      normalizedOpts.snapshotPath &&
+      normalizedOpts.snapshotRealPath
+    ) {
+      for (const loc of locs) {
+        if (
+          loc &&
+          typeof loc.path === "string" &&
+          !isPathInsideSnapshot(
+            loc.path,
+            normalizedOpts.snapshotPath,
+            normalizedOpts.snapshotRealPath,
+          )
+        ) {
+          return rejectResponse();
+        }
+      }
+    }
+
+    const allowOpt =
+      options.find((o) => o.kind === "allow_once") ??
+      options.find((o) => o.kind === "allow_always");
+    if (allowOpt) {
+      return {
+        outcome: {
+          outcome: "selected",
+          optionId: allowOpt.optionId,
+        },
+      };
+    }
+  }
+
+  return rejectResponse();
+}
+
+export interface RunPromptCallbacks {
+  onToolActivity?: (activity: {
+    title: string;
+    kind?: string;
+    filePath?: string;
+    filesReadCount: number;
+  }) => void;
+  onRepairing?: (validationError: string) => void;
+}
+
+export interface RunPromptOutput {
+  result: AnalysisResult;
+  acpSessionId: string;
+  observedFiles: string[];
+  readOnlyModeApplied: string | null;
+  securityWarnings: string[];
+}
+
+interface ActivePromptCollector {
+  snapshotPath: string;
+  snapshotRealPath: string;
+  allowedReadOnlyModes: string[];
+  textAfterLastTool: string;
+  allAssistantText: string;
+  observedFiles: Set<string>;
+  outOfScopePaths: Set<string>;
+  modeEscapedTo: string | null;
+  aborted: boolean;
+  onToolActivity?: RunPromptCallbacks["onToolActivity"];
+  onBoundaryViolation?: () => void;
+}
+
+interface SessionEntry {
+  sessionId: string;
+  snapshotPath: string;
+  readOnlyModeApplied: string | null;
+  busy: boolean;
+  invalidated: boolean;
+}
+
+interface ManagedProcess {
+  agentId: string;
+  specSignature: string;
+  child?: ChildProcessWithoutNullStreams;
+  connection: ClientConnection;
+  lastUsedAt: number;
+  idleTimer?: NodeJS.Timeout;
+  closed: boolean;
+  activeCollectors: Map<string, ActivePromptCollector>;
+  issueSessions: Map<string, SessionEntry>;
+  inFlightIssues: Set<string>;
+}
+
+export type AcpTransportFactory = (spec: AgentRuntimeSpec, cwd: string) => {
+  target: ReturnType<typeof ndJsonStream> | AgentApp;
+  child?: ChildProcessWithoutNullStreams;
+  getStderrTail?: () => string;
+};
+
+function defaultTransportFactory(spec: AgentRuntimeSpec, cwd: string) {
+  const child = spawn(spec.command, spec.args, {
+    cwd,
+    env: { ...process.env, ...(spec.env ?? {}) },
+    shell: false,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  let stderrTail = "";
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2000);
+  });
+
+  const webWritable = Writable.toWeb(child.stdin) as WritableStream<Uint8Array>;
+  const webReadable = Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>;
+  const stream = ndJsonStream(webWritable, webReadable);
+
+  return {
+    target: stream,
+    child,
+    getStderrTail: () => stderrTail,
+  };
+}
+
+function isAuthErrorMessage(msg: string): boolean {
+  return /auth|login|unauthorized|api.?key|credential|sign.?in|401/i.test(msg);
+}
+
+function extractToolFilePaths(update: SessionUpdate): string[] {
+  const paths: string[] = [];
+  if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+    const locs = update.locations;
+    if (Array.isArray(locs)) {
+      for (const loc of locs) {
+        if (loc && typeof loc.path === "string" && loc.path.trim()) {
+          paths.push(loc.path.trim());
+        }
+      }
+    }
+  }
+  return paths;
+}
+
+export interface AcpClientPoolOptions {
+  transportFactory?: AcpTransportFactory;
+  cancelGraceMs?: number;
+}
+
+export class AcpClientPool {
+  // Single-flight process map keyed by agentId (H2)
+  private pool = new Map<string, { sig: string; promise: Promise<ManagedProcess>; proc?: ManagedProcess }>();
+  private readonly transportFactory: AcpTransportFactory;
+  private readonly cancelGraceMs: number;
+
+  constructor(options: AcpClientPoolOptions | AcpTransportFactory = {}) {
+    if (typeof options === "function") {
+      this.transportFactory = options;
+      this.cancelGraceMs = DEFAULT_CANCEL_GRACE_MS;
+    } else {
+      this.transportFactory = options.transportFactory ?? defaultTransportFactory;
+      this.cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
+    }
+  }
+
+  private touchProcess(proc: ManagedProcess): void {
+    proc.lastUsedAt = Date.now();
+    if (proc.idleTimer) clearTimeout(proc.idleTimer);
+    proc.idleTimer = setTimeout(() => {
+      if (proc.activeCollectors.size === 0 && proc.inFlightIssues.size === 0) {
+        this.disposeProcessByRef(proc);
+      }
+    }, IDLE_TTL_MS);
+    proc.idleTimer.unref();
+  }
+
+  /**
+   * Disposes a specific ManagedProcess instance by object identity so stale timers
+   * or concurrent restarts can never accidentally kill a newer process (H2).
+   */
+  disposeProcessByRef(proc: ManagedProcess): void {
+    if (proc.closed) return;
+    proc.closed = true;
+    if (proc.idleTimer) clearTimeout(proc.idleTimer);
+    const current = this.pool.get(proc.agentId);
+    if (current?.proc === proc) {
+      this.pool.delete(proc.agentId);
+    }
+    try {
+      proc.connection.close();
+    } catch {
+      // ignore
+    }
+    if (proc.child && !proc.child.killed) {
+      proc.child.kill("SIGTERM");
+      setTimeout(() => {
+        if (proc.child && !proc.child.killed) proc.child.kill("SIGKILL");
+      }, 2000).unref();
+    }
+  }
+
+  disposeAll(): void {
+    for (const [id, entry] of Array.from(this.pool.entries())) {
+      this.pool.delete(id);
+      if (entry.proc) {
+        this.disposeProcessByRef(entry.proc);
+      } else {
+        entry.promise.then((p) => this.disposeProcessByRef(p)).catch(() => {});
+      }
+    }
+  }
+
+  private async getOrStartProcess(spec: AgentRuntimeSpec): Promise<ManagedProcess> {
+    const sig = JSON.stringify({
+      command: spec.command,
+      args: spec.args,
+      env: spec.env ?? {},
+    });
+
+    const existing = this.pool.get(spec.id);
+    if (existing && existing.sig === sig && !existing.proc?.closed) {
+      const proc = await existing.promise;
+      if (!proc.closed) {
+        this.touchProcess(proc);
+        return proc;
+      }
+    } else if (existing?.proc) {
+      this.disposeProcessByRef(existing.proc);
+    }
+
+    const startPromise = this.spawnAndInitializeProcess(spec, sig);
+    const record: { sig: string; promise: Promise<ManagedProcess>; proc?: ManagedProcess } = {
+      sig,
+      promise: startPromise,
+    };
+    this.pool.set(spec.id, record);
+
+    try {
+      const proc = await startPromise;
+      if (this.pool.get(spec.id) === record) {
+        record.proc = proc;
+      }
+      this.touchProcess(proc);
+      return proc;
+    } catch (err) {
+      if (this.pool.get(spec.id) === record) {
+        this.pool.delete(spec.id);
+      }
+      throw err;
+    }
+  }
+
+  private async spawnAndInitializeProcess(
+    spec: AgentRuntimeSpec,
+    sig: string,
+  ): Promise<ManagedProcess> {
+    // Stable process cwd that is never discarded between runs
+    const stableCwd = getEmptyCwdDir();
+    await fsPromises.mkdir(stableCwd, { recursive: true, mode: 0o700 });
+
+    const activeCollectors = new Map<string, ActivePromptCollector>();
+    const issueSessions = new Map<string, SessionEntry>();
+    const transport = this.transportFactory(spec, stableCwd);
+
+    const app = client({ name: "github-issue-advisor-bridge" })
+      .onRequest(methods.client.session.requestPermission, ({ params, signal }) => {
+        const collector = activeCollectors.get(params.sessionId);
+        return decideReadOnlyPermission(params, {
+          aborted: signal.aborted || Boolean(collector?.aborted),
+          snapshotPath: collector?.snapshotPath,
+          snapshotRealPath: collector?.snapshotRealPath,
+        });
+      })
+      .onNotification(methods.client.session.update, ({ params }: { params: SessionNotification }) => {
+        const collector = activeCollectors.get(params.sessionId);
+        const update = params.update;
+
+        // M6: detect mid-session mode changes away from read-only
+        if (update.sessionUpdate === "current_mode_update") {
+          const newMode = update.currentModeId;
+          for (const entry of issueSessions.values()) {
+            if (entry.sessionId === params.sessionId && !spec.readOnlyModeCandidates.includes(newMode)) {
+              entry.invalidated = true;
+            }
+          }
+          if (collector && !collector.allowedReadOnlyModes.includes(newMode)) {
+            collector.modeEscapedTo = newMode;
+            collector.onBoundaryViolation?.();
+          }
+          return;
+        }
+
+        if (update.sessionUpdate === "config_option_update") {
+          const modeOpt = (update.configOptions ?? []).find(
+            (opt) => opt.type === "select" && (opt.category === "mode" || opt.id === "mode"),
+          );
+          if (modeOpt && modeOpt.type === "select" && !spec.readOnlyModeCandidates.includes(modeOpt.currentValue)) {
+            for (const entry of issueSessions.values()) {
+              if (entry.sessionId === params.sessionId) entry.invalidated = true;
+            }
+            if (collector) {
+              collector.modeEscapedTo = modeOpt.currentValue;
+              collector.onBoundaryViolation?.();
+            }
+          }
+          return;
+        }
+
+        if (!collector) return;
+
+        if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+          if (update.sessionUpdate === "tool_call") {
+            collector.textAfterLastTool = "";
+          }
+          const paths = extractToolFilePaths(update);
+          for (const p of paths) {
+            // H4: detect out-of-snapshot file accesses even when agent bypasses requestPermission
+            if (!isPathInsideSnapshot(p, collector.snapshotPath, collector.snapshotRealPath)) {
+              collector.outOfScopePaths.add(p);
+              collector.onBoundaryViolation?.();
+            } else {
+              collector.observedFiles.add(p);
+            }
+          }
+          const title = update.title ?? (paths[0] ? `读取 ${paths[0]}` : "查阅代码");
+          collector.onToolActivity?.({
+            title,
+            kind: update.kind ?? undefined,
+            filePath: paths[0],
+            filesReadCount: collector.observedFiles.size,
+          });
+        } else if (update.sessionUpdate === "agent_message_chunk") {
+          if (update.content.type === "text" && update.content.text) {
+            collector.textAfterLastTool += update.content.text;
+            collector.allAssistantText += update.content.text;
+          }
+        }
+      });
+
+    const connection =
+      "writable" in transport.target
+        ? app.connect(transport.target)
+        : app.connect(transport.target);
+
+    const managed: ManagedProcess = {
+      agentId: spec.id,
+      specSignature: sig,
+      child: transport.child,
+      connection,
+      lastUsedAt: Date.now(),
+      closed: false,
+      activeCollectors,
+      issueSessions,
+      inFlightIssues: new Set(),
+    };
+
+    connection.closed.then(() => {
+      managed.closed = true;
+      const cur = this.pool.get(spec.id);
+      if (cur?.proc === managed) {
+        this.pool.delete(spec.id);
+      }
+    });
+
+    try {
+      const initResp = await connection.agent.request(methods.agent.initialize, {
+        protocolVersion: PROTOCOL_VERSION,
+        clientCapabilities: {
+          fs: {
+            readTextFile: false,
+            writeTextFile: false,
+          },
+          terminal: false,
+        },
+        clientInfo: {
+          name: "github-issue-advisor-bridge",
+          version: "0.1.0",
+        },
+      });
+
+      if (!initResp) {
+        throw new Error("Empty initialize response from ACP agent");
+      }
+    } catch (err) {
+      this.disposeProcessByRef(managed);
+      const stderr = transport.getStderrTail?.() ?? "";
+      const message = err instanceof Error ? err.message : String(err);
+      if (isAuthErrorMessage(`${message} ${stderr}`)) {
+        throw new BridgeAcpError(
+          "agent_auth_required",
+          `Agent (${spec.label}) 需要先在终端完成登录鉴权`,
+          `请在终端运行 ${spec.command} 完成登录后重试。`,
+        );
+      }
+      throw new BridgeAcpError(
+        "agent_not_found",
+        `启动 ACP Agent (${spec.label}) 失败：${message}`,
+        stderr ? `stderr: ${stderr.slice(-300)}` : `请确认命令 "${spec.command}" 已正确安装。`,
+      );
+    }
+
+    return managed;
+  }
+
+  private async ensureReadOnlyMode(
+    proc: ManagedProcess,
+    sessionId: string,
+    sessionResp: NewSessionResponse,
+    spec: AgentRuntimeSpec,
+    allowUnverifiedReadOnly: boolean,
+  ): Promise<string | null> {
+    const candidates = spec.readOnlyModeCandidates;
+
+    // 1. Prefer modern ACP configOptions (category === "mode" || id === "mode")
+    const modeConfig = (sessionResp.configOptions ?? []).find(
+      (opt) => opt.type === "select" && (opt.category === "mode" || opt.id === "mode"),
+    );
+
+    if (modeConfig && modeConfig.type === "select") {
+      const flatValues: string[] = [];
+      for (const o of modeConfig.options ?? []) {
+        if ("value" in o && typeof o.value === "string") {
+          flatValues.push(o.value);
+        } else if ("options" in o && Array.isArray(o.options)) {
+          for (const inner of o.options) {
+            if (typeof inner.value === "string") flatValues.push(inner.value);
+          }
+        }
+      }
+
+      const target = candidates.find((c) => flatValues.includes(c));
+      if (target) {
+        if (modeConfig.currentValue === target) {
+          return target;
+        }
+        const setResp = await proc.connection.agent.request(
+          methods.agent.session.setConfigOption,
+          {
+            sessionId,
+            configId: modeConfig.id,
+            value: target,
+          },
+        );
+        const updatedOpt = (setResp.configOptions ?? []).find(
+          (opt) => opt.id === modeConfig.id,
+        );
+        if (updatedOpt && updatedOpt.type === "select" && updatedOpt.currentValue === target) {
+          return target;
+        }
+      }
+    }
+
+    // 2. Fallback to legacy ACP session.modes
+    const legacyModes = sessionResp.modes;
+    if (legacyModes && Array.isArray(legacyModes.availableModes)) {
+      const availableIds = legacyModes.availableModes.map((m) => m.id);
+      const target = candidates.find((c) => availableIds.includes(c));
+      if (target) {
+        if (legacyModes.currentModeId === target) {
+          return target;
+        }
+        // Per ACP v1 spec, setMode returns empty object on success and throws on rejection
+        await proc.connection.agent.request(methods.agent.session.setMode, {
+          sessionId,
+          modeId: target,
+        });
+        return target;
+      }
+    }
+
+    if (allowUnverifiedReadOnly) {
+      return null;
+    }
+
+    throw new BridgeAcpError(
+      "readonly_unverified",
+      `Agent (${spec.label}) 未提供可验证的只读模式（期望：${candidates.join(" / ")}）`,
+      "为保护本机安全，默认阻止运行。你可在面板中切换已验证的只读 Agent，或勾选「允许未验证只读模式」后再试。",
+    );
+  }
+
+  async runAnalysisPrompt(params: {
+    spec: AgentRuntimeSpec;
+    issueKey: string;
+    snapshotPath: string;
+    promptText: string;
+    timeoutMs: number;
+    allowUnverifiedReadOnly: boolean;
+    signal?: AbortSignal;
+    callbacks?: RunPromptCallbacks;
+  }): Promise<RunPromptOutput> {
+    const {
+      spec,
+      issueKey,
+      snapshotPath,
+      promptText,
+      timeoutMs,
+      allowUnverifiedReadOnly,
+      signal,
+      callbacks,
+    } = params;
+
+    // M2: check pre-aborted signal immediately before spawning or prompting
+    if (signal?.aborted) {
+      throw new BridgeAcpError("analysis_cancelled", "分析已取消");
+    }
+
+    const snapshotOriginalRoot = path.resolve(snapshotPath);
+    const snapshotRealRoot = await fsPromises
+      .realpath(snapshotOriginalRoot)
+      .catch(() => snapshotOriginalRoot);
+
+    const proc = await this.getOrStartProcess(spec);
+
+    // H2: reserve inFlightIssues synchronously before any await
+    if (proc.inFlightIssues.has(issueKey)) {
+      throw new BridgeAcpError(
+        "internal_error",
+        "该 Issue 正在分析中，请等待当前分析完成或先取消。",
+      );
+    }
+    proc.inFlightIssues.add(issueKey);
+
+    let sessionEntry = proc.issueSessions.get(issueKey);
+
+    try {
+      if (signal?.aborted) {
+        throw new BridgeAcpError("analysis_cancelled", "分析已取消");
+      }
+
+      // M6: Reuse session ONLY if snapshot matches, not invalidated, and readOnly policy still satisfied
+      const canReuse =
+        Boolean(sessionEntry) &&
+        !sessionEntry!.invalidated &&
+        sessionEntry!.snapshotPath === snapshotOriginalRoot &&
+        (sessionEntry!.readOnlyModeApplied !== null || allowUnverifiedReadOnly);
+
+      if (!canReuse) {
+        const newResp = await proc.connection.agent.request(methods.agent.session.new, {
+          cwd: snapshotRealRoot,
+          mcpServers: [],
+        });
+
+        const appliedMode = await this.ensureReadOnlyMode(
+          proc,
+          newResp.sessionId,
+          newResp,
+          spec,
+          allowUnverifiedReadOnly,
+        );
+
+        sessionEntry = {
+          sessionId: newResp.sessionId,
+          snapshotPath: snapshotOriginalRoot,
+          readOnlyModeApplied: appliedMode,
+          busy: false,
+          invalidated: false,
+        };
+        proc.issueSessions.set(issueKey, sessionEntry);
+      }
+
+      sessionEntry!.busy = true;
+      const sessionId = sessionEntry!.sessionId;
+
+      let timedOut = false;
+      let boundaryAborted = false;
+      let resolveHardDeadline: ((err: BridgeAcpError) => void) | null = null;
+      let graceTimer: NodeJS.Timeout | undefined;
+
+      const scheduleHardKill = (reasonErr: BridgeAcpError) => {
+        if (graceTimer) return;
+        graceTimer = setTimeout(() => {
+          // H1: agent ignored cancel -> force dispose process so awaiting prompt cannot hang forever
+          this.disposeProcessByRef(proc);
+          resolveHardDeadline?.(reasonErr);
+        }, this.cancelGraceMs);
+        graceTimer.unref();
+      };
+
+      const cancelSession = (reasonErr: BridgeAcpError) => {
+        collector.aborted = true;
+        proc.connection.agent
+          .notify(methods.agent.session.cancel, { sessionId })
+          .catch(() => {});
+        scheduleHardKill(reasonErr);
+      };
+
+      const collector: ActivePromptCollector = {
+        snapshotPath: snapshotOriginalRoot,
+        snapshotRealPath: snapshotRealRoot,
+        allowedReadOnlyModes: spec.readOnlyModeCandidates,
+        textAfterLastTool: "",
+        allAssistantText: "",
+        observedFiles: new Set<string>(),
+        outOfScopePaths: new Set<string>(),
+        modeEscapedTo: null,
+        aborted: false,
+        onToolActivity: callbacks?.onToolActivity,
+        onBoundaryViolation: () => {
+          boundaryAborted = true;
+          sessionEntry!.invalidated = true;
+          cancelSession(
+            new BridgeAcpError(
+              "internal_error",
+              "检测到越界文件访问或模式切换，已中止本次分析。",
+            ),
+          );
+        },
+      };
+      proc.activeCollectors.set(sessionId, collector);
+
+      const onAbort = () =>
+        cancelSession(new BridgeAcpError("analysis_cancelled", "分析已取消"));
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      const timeoutErr = new BridgeAcpError(
+        "analysis_timeout",
+        `ACP Agent 分析超时（超过 ${Math.round(timeoutMs / 1000)} 秒）`,
+        "Agent 未在规定时间内完成，已中止本次请求。",
+      );
+      const timer = setTimeout(() => {
+        timedOut = true;
+        cancelSession(timeoutErr);
+      }, timeoutMs);
+      timer.unref();
+
+      const executePrompt = async (text: string): Promise<string> => {
+        if (signal?.aborted) {
+          throw new BridgeAcpError("analysis_cancelled", "分析已取消");
+        }
+        collector.textAfterLastTool = "";
+        collector.allAssistantText = "";
+
+        const hardDeadlinePromise = new Promise<never>((_resolve, reject) => {
+          resolveHardDeadline = reject;
+        });
+
+        try {
+          await Promise.race([
+            proc.connection.agent.request(methods.agent.session.prompt, {
+              sessionId,
+              prompt: [{ type: "text", text }],
+            }),
+            hardDeadlinePromise,
+          ]);
+        } catch (err) {
+          if (err instanceof BridgeAcpError) {
+            throw err;
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          if (timedOut) {
+            throw timeoutErr;
+          }
+          if (signal?.aborted) {
+            throw new BridgeAcpError("analysis_cancelled", "分析已取消");
+          }
+          if (boundaryAborted) {
+            // Let outer handler surface boundary warning cleanly
+            return collector.textAfterLastTool.trim() || collector.allAssistantText.trim();
+          }
+          if (isAuthErrorMessage(msg)) {
+            throw new BridgeAcpError(
+              "agent_auth_required",
+              `Agent (${spec.label}) 鉴权失败：${msg}`,
+              `请在终端完成 ${spec.command} 登录后重试。`,
+            );
+          }
+          proc.issueSessions.delete(issueKey);
+          throw new BridgeAcpError("internal_error", `ACP 执行失败：${msg}`);
+        } finally {
+          resolveHardDeadline = null;
+        }
+
+        if (timedOut) throw timeoutErr;
+        if (signal?.aborted) {
+          throw new BridgeAcpError("analysis_cancelled", "分析已取消");
+        }
+
+        return collector.textAfterLastTool.trim() || collector.allAssistantText.trim();
+      };
+
+      try {
+        const buildSecurityWarnings = (): string[] => {
+          const warnings: string[] = [];
+          if (collector.outOfScopePaths.size > 0) {
+            warnings.push(
+              `检测到 Agent 尝试访问隔离快照外路径（${Array.from(collector.outOfScopePaths).slice(0, 3).join(", ")}），已触发拦截。`,
+            );
+          }
+          if (collector.modeEscapedTo) {
+            warnings.push(
+              `检测到 Agent 会话中途离开只读模式（切至 ${collector.modeEscapedTo}），已作废该会话。`,
+            );
+          }
+          return warnings;
+        };
+
+        const firstOutput = await executePrompt(promptText);
+        const warningsAfterFirst = buildSecurityWarnings();
+        if (boundaryAborted && warningsAfterFirst.length > 0) {
+          throw new BridgeAcpError(
+            "readonly_unverified",
+            warningsAfterFirst.join(" "),
+            "为防止敏感文件泄露，本次分析已中止。",
+          );
+        }
+
+        const parsedFirst = parseAnalysisResult(firstOutput);
+        if (parsedFirst.ok) {
+          return {
+            result: parsedFirst.data,
+            acpSessionId: sessionId,
+            observedFiles: Array.from(collector.observedFiles),
+            readOnlyModeApplied: sessionEntry!.readOnlyModeApplied,
+            securityWarnings: warningsAfterFirst,
+          };
+        }
+
+        // Single repair turn inside the same ACP session
+        callbacks?.onRepairing?.(parsedFirst.error);
+        const repairedOutput = await executePrompt(buildRepairPrompt(parsedFirst.error));
+        const warningsAfterRepair = buildSecurityWarnings();
+        if (boundaryAborted && warningsAfterRepair.length > 0) {
+          throw new BridgeAcpError(
+            "readonly_unverified",
+            warningsAfterRepair.join(" "),
+            "为防止敏感文件泄露，本次分析已中止。",
+          );
+        }
+
+        const parsedSecond = parseAnalysisResult(repairedOutput);
+        if (parsedSecond.ok) {
+          return {
+            result: parsedSecond.data,
+            acpSessionId: sessionId,
+            observedFiles: Array.from(collector.observedFiles),
+            readOnlyModeApplied: sessionEntry!.readOnlyModeApplied,
+            securityWarnings: warningsAfterRepair,
+          };
+        }
+
+        throw new BridgeAcpError(
+          "json_repair_failed",
+          `模型返回格式未能通过校验（自动修复 1 次后仍失败）：${parsedSecond.error}`,
+          "可点击重试，或在设置中切换其他已验证 Agent。",
+        );
+      } finally {
+        clearTimeout(timer);
+        if (graceTimer) clearTimeout(graceTimer);
+        signal?.removeEventListener("abort", onAbort);
+        proc.activeCollectors.delete(sessionId);
+        if (sessionEntry) sessionEntry.busy = false;
+      }
+    } finally {
+      proc.inFlightIssues.delete(issueKey);
+      if (!proc.closed) this.touchProcess(proc);
+    }
+  }
+}

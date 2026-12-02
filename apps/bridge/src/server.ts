@@ -1,0 +1,807 @@
+import crypto from "node:crypto";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import { z } from "zod";
+import {
+  AnalyzeRequestSchema,
+  REPO_SLUG_REGEX,
+  buildAnalysisPrompt,
+  normalizeAndVerifyDiff,
+  type AnalysisResult,
+  type AnalyzeErrorCode,
+  type AnalyzeSseEvent,
+  type BridgeHealth,
+  type IssueSnapshot,
+  type RepoContext,
+} from "@issue-advisor/shared";
+import { AcpClientPool, BridgeAcpError, type AcpTransportFactory } from "./acp-client.js";
+import {
+  getAllAgentSpecs,
+  getConfigPath,
+  loadOrCreateConfig,
+  loadOrCreateToken,
+  probeAvailableAgents,
+  saveConfig,
+  type BridgeConfigFile,
+} from "./config.js";
+import { fetchIssueWithFallback, isGhAuthenticated } from "./issue.js";
+import { runPresearch } from "./presearch.js";
+import {
+  RepoResolver,
+  buildIssueOnlyRepoContext,
+  cloneRepoToCache,
+  discardSnapshot,
+  prepareIsolatedSnapshot,
+  verifySnapshotClean,
+} from "./repo.js";
+import { applyCorsHeaders, validateRequestSecurity } from "./security.js";
+import { verifyAndEnrichResult } from "./verify.js";
+
+const BRIDGE_VERSION = "0.1.0";
+const RUN_TTL_MS = 30 * 60 * 1000;
+
+const IssueRequestSchema = z.object({
+  owner: z.string().regex(REPO_SLUG_REGEX),
+  repo: z.string().regex(REPO_SLUG_REGEX),
+  number: z.number().int().positive(),
+});
+
+const RepoResolveRequestSchema = z.object({
+  owner: z.string().regex(REPO_SLUG_REGEX),
+  repo: z.string().regex(REPO_SLUG_REGEX),
+});
+
+// HTTP config updates ONLY allow selecting an existing preset/custom agentId.
+// Executable command/args and scanRoots can NEVER be mutated over HTTP.
+const ConfigUpdateSchema = z.object({
+  selectedAgentId: z.string().min(1),
+});
+
+interface RunRecord {
+  runId: string;
+  issueKey: string;
+  status: "running" | "completed" | "error";
+  abortController: AbortController;
+  subscribers: Set<ServerResponse>;
+  startedEvent: AnalyzeSseEvent;
+  lastRepoEvent?: AnalyzeSseEvent;
+  lastPresearchEvent?: AnalyzeSseEvent;
+  lastProgressEvent?: AnalyzeSseEvent;
+  latestResult?: {
+    runId: string;
+    issueSnapshot: IssueSnapshot;
+    result: AnalysisResult;
+    repoContext: RepoContext;
+    acpSessionId: string | null;
+    agentId: string;
+    elapsedMs: number;
+    supplement: string | null;
+  };
+  latestError?: {
+    code: AnalyzeErrorCode;
+    message: string;
+    hint?: string;
+  };
+  updatedAt: number;
+}
+
+export interface BridgeServerOptions {
+  port?: number;
+  token?: string;
+  config?: BridgeConfigFile;
+  allowedOrigins?: string[];
+  transportFactory?: AcpTransportFactory;
+  cancelGraceMs?: number;
+  cloneFn?: typeof cloneRepoToCache;
+}
+
+export interface BridgeServerHandle {
+  server: http.Server;
+  port: number;
+  token: string;
+  config: BridgeConfigFile;
+  close: () => Promise<void>;
+}
+
+async function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on("data", (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error("Request body too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      try {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch {
+        reject(new Error("Invalid JSON body"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function sendJson(res: ServerResponse, statusCode: number, body: unknown, corsOrigin?: string): void {
+  applyCorsHeaders(res, corsOrigin);
+  res.statusCode = statusCode;
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.end(JSON.stringify(body));
+}
+
+function writeSseEvent(res: ServerResponse, event: AnalyzeSseEvent): void {
+  if (res.writableEnded || res.destroyed) return;
+  res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+}
+
+function assertNotAborted(signal: AbortSignal): void {
+  if (signal.aborted) {
+    throw new BridgeAcpError("analysis_cancelled", "分析已取消");
+  }
+}
+
+export async function startBridgeServer(
+  options: BridgeServerOptions = {},
+): Promise<BridgeServerHandle> {
+  let config = options.config ?? (await loadOrCreateConfig());
+  let activePort = options.port ?? config.port;
+  const token = options.token ?? (await loadOrCreateToken()).token;
+  const repoResolver = new RepoResolver();
+  const acpPool = new AcpClientPool({
+    transportFactory: options.transportFactory,
+    cancelGraceMs: options.cancelGraceMs,
+  });
+  const doClone = options.cloneFn ?? cloneRepoToCache;
+
+  const runsById = new Map<string, RunRecord>();
+  const latestRunByIssue = new Map<string, RunRecord>();
+  const activeClones = new Map<string, AbortController>();
+
+  const pruneExpiredRuns = () => {
+    const now = Date.now();
+    for (const [issueKey, run] of Array.from(latestRunByIssue.entries())) {
+      if (run.status !== "running" && now - run.updatedAt > RUN_TTL_MS) {
+        latestRunByIssue.delete(issueKey);
+        runsById.delete(run.runId);
+      }
+    }
+    for (const [id, run] of Array.from(runsById.entries())) {
+      if (run.status !== "running" && now - run.updatedAt > RUN_TTL_MS) {
+        runsById.delete(id);
+      }
+    }
+  };
+
+  const broadcast = (run: RunRecord, event: AnalyzeSseEvent) => {
+    if (event.type === "repo_resolved") run.lastRepoEvent = event;
+    else if (event.type === "presearch") run.lastPresearchEvent = event;
+    else if (event.type === "status" || event.type === "tool_activity") {
+      run.lastProgressEvent = event;
+    }
+
+    for (const sub of Array.from(run.subscribers)) {
+      if (sub.writableEnded || sub.destroyed) {
+        run.subscribers.delete(sub);
+      } else {
+        writeSseEvent(sub, event);
+      }
+    }
+  };
+
+  const attachSseSubscriber = (run: RunRecord, res: ServerResponse, corsOrigin?: string) => {
+    applyCorsHeaders(res, corsOrigin);
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache");
+    res.setHeader("Connection", "keep-alive");
+
+    run.subscribers.add(res);
+    // M1: Use res.on("close") rather than req.on("close") to detect actual client disconnect
+    res.on("close", () => {
+      run.subscribers.delete(res);
+    });
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", `http://127.0.0.1:${activePort}`);
+    const pathname = url.pathname;
+    const method = req.method ?? "GET";
+
+    if (method === "OPTIONS") {
+      const check = validateRequestSecurity(
+        req,
+        { port: activePort, token, allowedOrigins: options.allowedOrigins },
+        true,
+      );
+      if (!check.ok) {
+        sendJson(res, check.statusCode ?? 403, { error: check.code, message: check.message });
+        return;
+      }
+      applyCorsHeaders(res, check.corsOrigin);
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/ping") {
+      const check = validateRequestSecurity(
+        req,
+        { port: activePort, token, allowedOrigins: options.allowedOrigins },
+        true,
+      );
+      if (!check.ok) {
+        sendJson(res, check.statusCode ?? 403, { error: check.code, message: check.message });
+        return;
+      }
+      sendJson(res, 200, { ok: true, version: BRIDGE_VERSION }, check.corsOrigin);
+      return;
+    }
+
+    const auth = validateRequestSecurity(req, {
+      port: activePort,
+      token,
+      allowedOrigins: options.allowedOrigins,
+    });
+    if (!auth.ok) {
+      sendJson(
+        res,
+        auth.statusCode ?? 401,
+        { code: auth.code ?? "unauthorized", message: auth.message },
+        auth.corsOrigin,
+      );
+      return;
+    }
+
+    try {
+      pruneExpiredRuns();
+
+      if (method === "GET" && pathname === "/api/health") {
+        if (!options.config) {
+          config = await loadOrCreateConfig();
+        }
+        const [agents, ghAvailable] = await Promise.all([
+          probeAvailableAgents(config),
+          isGhAuthenticated(),
+        ]);
+        const payload: BridgeHealth = {
+          ok: true,
+          version: BRIDGE_VERSION,
+          selectedAgentId: config.selectedAgentId,
+          agents,
+          scanRoots: config.scanRoots,
+          repoOverrides: config.repoOverrides,
+          configPath: getConfigPath(),
+          ghAvailable,
+        };
+        sendJson(res, 200, payload, auth.corsOrigin);
+        return;
+      }
+
+      if (method === "PUT" && pathname === "/api/config") {
+        const body = await readJsonBody(req);
+        const parsed = ConfigUpdateSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(
+            res,
+            400,
+            { code: "bad_request", message: "Only selectedAgentId may be updated via HTTP" },
+            auth.corsOrigin,
+          );
+          return;
+        }
+        const specs = getAllAgentSpecs(config);
+        if (!specs.some((s) => s.id === parsed.data.selectedAgentId)) {
+          sendJson(
+            res,
+            400,
+            { code: "unknown_agent", message: `Unknown agentId: ${parsed.data.selectedAgentId}` },
+            auth.corsOrigin,
+          );
+          return;
+        }
+        config = { ...config, selectedAgentId: parsed.data.selectedAgentId };
+        if (!options.config) {
+          await saveConfig(config);
+        }
+        sendJson(res, 200, { ok: true, selectedAgentId: config.selectedAgentId }, auth.corsOrigin);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/issue") {
+        const body = await readJsonBody(req);
+        const parsed = IssueRequestSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(res, 400, { code: "bad_request", message: "Invalid issue locator" }, auth.corsOrigin);
+          return;
+        }
+        const snapshot = await fetchIssueWithFallback(
+          parsed.data.owner,
+          parsed.data.repo,
+          parsed.data.number,
+        );
+        sendJson(res, 200, snapshot, auth.corsOrigin);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/repo/resolve") {
+        const body = await readJsonBody(req);
+        const parsed = RepoResolveRequestSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(res, 400, { code: "bad_request", message: "Invalid repository" }, auth.corsOrigin);
+          return;
+        }
+        if (!options.config) {
+          config = await loadOrCreateConfig();
+        }
+        const resolved = await repoResolver.resolve(parsed.data.owner, parsed.data.repo, config);
+        sendJson(res, 200, resolved, auth.corsOrigin);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/repo/clone") {
+        const body = await readJsonBody(req);
+        const parsed = RepoResolveRequestSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(res, 400, { code: "bad_request", message: "Invalid repository" }, auth.corsOrigin);
+          return;
+        }
+        const slug = `${parsed.data.owner}/${parsed.data.repo}`.toLowerCase();
+        if (activeClones.has(slug)) {
+          sendJson(
+            res,
+            409,
+            { code: "clone_in_progress", message: `仓库 ${parsed.data.owner}/${parsed.data.repo} 正在克隆中` },
+            auth.corsOrigin,
+          );
+          return;
+        }
+
+        const ac = new AbortController();
+        activeClones.set(slug, ac);
+
+        applyCorsHeaders(res, auth.corsOrigin);
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache");
+        res.setHeader("Connection", "keep-alive");
+
+        // M1: Abort clone ONLY when response socket closes before completion (NOT req.on("close"))
+        res.on("close", () => {
+          if (!res.writableEnded) ac.abort();
+        });
+
+        try {
+          const result = await doClone({
+            owner: parsed.data.owner,
+            repo: parsed.data.repo,
+            signal: ac.signal,
+            onProgress: (line) => {
+              if (!res.writableEnded) {
+                res.write(`event: progress\ndata: ${JSON.stringify({ line })}\n\n`);
+              }
+            },
+          });
+          if (!res.writableEnded) {
+            res.write(`event: done\ndata: ${JSON.stringify(result)}\n\n`);
+            res.end();
+          }
+        } catch (err) {
+          if (!res.writableEnded) {
+            res.write(
+              `event: error\ndata: ${JSON.stringify({ message: err instanceof Error ? err.message : String(err) })}\n\n`,
+            );
+            res.end();
+          }
+        } finally {
+          if (activeClones.get(slug) === ac) {
+            activeClones.delete(slug);
+          }
+        }
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/repo/clone/cancel") {
+        const body = (await readJsonBody(req)) as { owner?: string; repo?: string };
+        if (body.owner && body.repo) {
+          const slug = `${body.owner}/${body.repo}`.toLowerCase();
+          activeClones.get(slug)?.abort();
+        }
+        sendJson(res, 200, { ok: true }, auth.corsOrigin);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/runs/latest") {
+        const issueKey = url.searchParams.get("issueKey") ?? "";
+        const run = latestRunByIssue.get(issueKey);
+        if (!run) {
+          sendJson(res, 200, { found: false }, auth.corsOrigin);
+          return;
+        }
+        sendJson(
+          res,
+          200,
+          {
+            found: true,
+            runId: run.runId,
+            status: run.status,
+            result: run.latestResult ?? null,
+            error: run.latestError ?? null,
+            updatedAt: run.updatedAt,
+          },
+          auth.corsOrigin,
+        );
+        return;
+      }
+
+      // Attach SSE to an existing running run by issueKey (B1)
+      if (method === "GET" && pathname === "/api/runs/stream") {
+        const issueKey = url.searchParams.get("issueKey") ?? "";
+        const existing = latestRunByIssue.get(issueKey);
+        if (!existing || existing.status !== "running") {
+          sendJson(res, 404, { code: "not_running", message: "No active run for issueKey" }, auth.corsOrigin);
+          return;
+        }
+        attachSseSubscriber(existing, res, auth.corsOrigin);
+        writeSseEvent(res, existing.startedEvent);
+        if (existing.lastRepoEvent) writeSseEvent(res, existing.lastRepoEvent);
+        if (existing.lastPresearchEvent) writeSseEvent(res, existing.lastPresearchEvent);
+        if (existing.lastProgressEvent) writeSseEvent(res, existing.lastProgressEvent);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/analyze/cancel") {
+        const body = (await readJsonBody(req)) as { runId?: string; issueKey?: string };
+        const run = body.runId
+          ? runsById.get(body.runId)
+          : body.issueKey
+            ? latestRunByIssue.get(body.issueKey)
+            : undefined;
+        if (run && run.status === "running") {
+          run.abortController.abort();
+        }
+        sendJson(res, 200, { ok: true }, auth.corsOrigin);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/analyze") {
+        const body = await readJsonBody(req);
+        const parsed = AnalyzeRequestSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(
+            res,
+            400,
+            { code: "bad_request", message: parsed.error.issues.map((i) => i.message).join("; ") },
+            auth.corsOrigin,
+          );
+          return;
+        }
+
+        if (!options.config) {
+          config = await loadOrCreateConfig();
+        }
+
+        const reqData = parsed.data;
+        const issue = reqData.issueSnapshot;
+
+        // B1 + H2: Single-flight per issueKey. If this issue already has an active run,
+        // attach the new SSE subscriber and replay latest state instead of starting a duplicate run.
+        const activeRun = latestRunByIssue.get(issue.key);
+        if (activeRun && activeRun.status === "running") {
+          attachSseSubscriber(activeRun, res, auth.corsOrigin);
+          writeSseEvent(res, activeRun.startedEvent);
+          if (activeRun.lastRepoEvent) writeSseEvent(res, activeRun.lastRepoEvent);
+          if (activeRun.lastPresearchEvent) writeSseEvent(res, activeRun.lastPresearchEvent);
+          if (activeRun.lastProgressEvent) writeSseEvent(res, activeRun.lastProgressEvent);
+          return;
+        }
+
+        const specs = getAllAgentSpecs(config);
+        const agentId = reqData.agentId ?? config.selectedAgentId;
+        const spec = specs.find((s) => s.id === agentId);
+        if (!spec) {
+          sendJson(
+            res,
+            400,
+            { code: "agent_not_found", message: `未找到 Agent 配置：${agentId}` },
+            auth.corsOrigin,
+          );
+          return;
+        }
+
+        // Remove superseded finished run from runsById to prevent unbounded memory growth
+        if (activeRun) {
+          runsById.delete(activeRun.runId);
+        }
+
+        const runId = crypto.randomUUID();
+        const startedEvent: AnalyzeSseEvent = {
+          type: "run_started",
+          runId,
+          issueKey: issue.key,
+          agentId: spec.id,
+          agentLabel: spec.label,
+        };
+        const run: RunRecord = {
+          runId,
+          issueKey: issue.key,
+          status: "running",
+          abortController: new AbortController(),
+          subscribers: new Set(),
+          startedEvent,
+          updatedAt: Date.now(),
+        };
+        runsById.set(runId, run);
+        latestRunByIssue.set(issue.key, run);
+
+        attachSseSubscriber(run, res, auth.corsOrigin);
+        const startedAt = Date.now();
+        broadcast(run, startedEvent);
+
+        void (async () => {
+          const signal = run.abortController.signal;
+          try {
+            assertNotAborted(signal);
+
+            let repoContext: RepoContext;
+            if (reqData.repoModePreference === "issue_only") {
+              repoContext = buildIssueOnlyRepoContext(issue.owner, issue.repo);
+            } else {
+              broadcast(run, {
+                type: "status",
+                stage: "resolving_repo",
+                message: `正在定位仓库 ${issue.owner}/${issue.repo}...`,
+              });
+
+              const resolved = await repoResolver.resolve(issue.owner, issue.repo, config);
+              assertNotAborted(signal);
+
+              if (resolved.status === "local_hit") {
+                const chosenCandidate =
+                  (reqData.selectedLocalPath &&
+                    resolved.candidates.find((c) => c.path === reqData.selectedLocalPath)) ||
+                  resolved.candidates[0];
+                if (!chosenCandidate) {
+                  throw new BridgeAcpError("repo_not_found", "未找到可用的本地仓库路径");
+                }
+                broadcast(run, {
+                  type: "status",
+                  stage: "preparing_snapshot",
+                  message: "正在创建只读隔离代码快照...",
+                });
+                repoContext = await prepareIsolatedSnapshot({
+                  owner: issue.owner,
+                  repo: issue.repo,
+                  issueNumber: issue.number,
+                  sourcePath: chosenCandidate.path,
+                  mode: "local_snapshot",
+                  remoteName: chosenCandidate.remoteName,
+                });
+              } else if (resolved.status === "cached_clone" && resolved.cachedPath) {
+                broadcast(run, {
+                  type: "status",
+                  stage: "preparing_snapshot",
+                  message: "正在同步缓存仓库并创建只读快照...",
+                });
+                repoContext = await prepareIsolatedSnapshot({
+                  owner: issue.owner,
+                  repo: issue.repo,
+                  issueNumber: issue.number,
+                  sourcePath: resolved.cachedPath,
+                  mode: "cached_clone",
+                });
+              } else {
+                throw new BridgeAcpError(
+                  "repo_not_found",
+                  `本机未找到 ${issue.owner}/${issue.repo}`,
+                  resolved.repoSizeKb
+                    ? `远程仓库约 ${(resolved.repoSizeKb / 1024).toFixed(1)} MB，可一键浅克隆或使用仅 Issue 模式。`
+                    : "可一键浅克隆到缓存目录，或直接以仅 Issue 模式分析。",
+                );
+              }
+            }
+
+            assertNotAborted(signal);
+            broadcast(run, { type: "repo_resolved", repoContext });
+
+            let presearch = null;
+            if (repoContext.mode !== "issue_only" && repoContext.snapshotPath) {
+              broadcast(run, {
+                type: "status",
+                stage: "presearching",
+                message: "正在快速预检索候选代码文件...",
+              });
+              presearch = await runPresearch(repoContext.snapshotPath, issue);
+              assertNotAborted(signal);
+              broadcast(run, {
+                type: "presearch",
+                candidates: presearch.candidates,
+                terms: presearch.terms,
+              });
+            }
+
+            const promptText = buildAnalysisPrompt({
+              issue,
+              repoContext,
+              presearch,
+              previousSupplements: reqData.previousSupplements,
+              previousResult: reqData.previousResult,
+              newSupplement: reqData.supplement,
+            });
+
+            assertNotAborted(signal);
+            broadcast(run, {
+              type: "status",
+              stage: "starting_agent",
+              message: `正在连接 ${spec.label} 并校验只读模式...`,
+            });
+
+            const timeoutMs = reqData.supplement
+              ? config.followUpTimeoutMs
+              : config.initialTimeoutMs;
+
+            broadcast(run, {
+              type: "status",
+              stage: "analyzing",
+              message:
+                repoContext.mode === "issue_only"
+                  ? "正在分析 Issue 内容..."
+                  : "Agent 正在只读查阅代码并生成处理建议...",
+            });
+
+            const acpOut = await acpPool.runAnalysisPrompt({
+              spec,
+              issueKey: issue.key,
+              snapshotPath: repoContext.snapshotPath!,
+              promptText,
+              timeoutMs,
+              allowUnverifiedReadOnly: reqData.allowUnverifiedReadOnly,
+              signal,
+              callbacks: {
+                onToolActivity: (activity) => {
+                  broadcast(run, {
+                    type: "tool_activity",
+                    ...activity,
+                  });
+                },
+                onRepairing: () => {
+                  broadcast(run, {
+                    type: "status",
+                    stage: "repairing",
+                    message: "输出格式校验未通过，正在自动修复 1 次...",
+                  });
+                },
+              },
+            });
+
+            assertNotAborted(signal);
+            broadcast(run, {
+              type: "status",
+              stage: "verifying",
+              message: "正在校验快照洁净度与代码引用行号...",
+            });
+
+            const warnings: string[] = [...acpOut.securityWarnings];
+            if (repoContext.mode !== "issue_only" && repoContext.snapshotPath) {
+              const cleanCheck = await verifySnapshotClean(repoContext.snapshotPath);
+              if (!cleanCheck.clean) {
+                warnings.push(
+                  `警告：隔离快照检测到未预期改动（${cleanCheck.dirtyFiles.slice(0, 3).join(", ")}），已销毁该快照，请勿直接信任本次输出。`,
+                );
+                await discardSnapshot(repoContext.snapshotPath).catch(() => {});
+              }
+            }
+
+            const diffNormalized = normalizeAndVerifyDiff(
+              reqData.previousResult,
+              acpOut.result,
+              reqData.supplement,
+            );
+            const verified = await verifyAndEnrichResult(
+              diffNormalized,
+              repoContext,
+              acpOut.observedFiles,
+            );
+            if (warnings.length > 0) {
+              verified.untrustedWarning = warnings.join(" ");
+            }
+
+            const elapsedMs = Date.now() - startedAt;
+            run.status = "completed";
+            run.updatedAt = Date.now();
+            run.latestResult = {
+              runId,
+              issueSnapshot: issue,
+              result: verified,
+              repoContext,
+              acpSessionId: acpOut.acpSessionId,
+              agentId: spec.id,
+              elapsedMs,
+              supplement: reqData.supplement,
+            };
+
+            broadcast(run, {
+              type: "result",
+              runId,
+              result: verified,
+              repoContext,
+              acpSessionId: acpOut.acpSessionId,
+              agentId: spec.id,
+              elapsedMs,
+            });
+          } catch (err) {
+            const bridgeErr =
+              err instanceof BridgeAcpError
+                ? err
+                : new BridgeAcpError(
+                    "internal_error",
+                    err instanceof Error ? err.message : String(err),
+                  );
+            run.status = "error";
+            run.updatedAt = Date.now();
+            run.latestError = {
+              code: bridgeErr.code,
+              message: bridgeErr.message,
+              hint: bridgeErr.hint,
+            };
+            broadcast(run, {
+              type: "error",
+              code: bridgeErr.code,
+              message: bridgeErr.message,
+              hint: bridgeErr.hint,
+            });
+          } finally {
+            for (const sub of Array.from(run.subscribers)) {
+              if (!sub.writableEnded && !sub.destroyed) {
+                sub.end();
+              }
+            }
+            run.subscribers.clear();
+          }
+        })();
+        return;
+      }
+
+      sendJson(res, 404, { code: "not_found", message: `Unknown route: ${method} ${pathname}` }, auth.corsOrigin);
+    } catch (err) {
+      sendJson(
+        res,
+        500,
+        { code: "internal_error", message: err instanceof Error ? err.message : String(err) },
+        auth.corsOrigin,
+      );
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(activePort, "127.0.0.1", () => {
+      server.off("error", reject);
+      const addr = server.address();
+      if (typeof addr === "object" && addr) {
+        activePort = addr.port;
+      }
+      resolve();
+    });
+  });
+
+  return {
+    server,
+    port: activePort,
+    token,
+    config,
+    close: async () => {
+      acpPool.disposeAll();
+      for (const ac of activeClones.values()) ac.abort();
+      for (const run of runsById.values()) {
+        if (run.status === "running") run.abortController.abort();
+      }
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
