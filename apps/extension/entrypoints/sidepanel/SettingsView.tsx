@@ -7,7 +7,14 @@ import {
   updateSelectedAgent,
 } from "../../utils/bridge-api.js";
 import type { ExtensionSettings } from "../../utils/storage.js";
-import { IconArrowLeft, IconCheck, IconShieldCheck, IconSync } from "./icons.js";
+import { IconArrowLeft, IconCheck, IconExternalLink, IconShieldCheck, IconSync } from "./icons.js";
+
+const agentDownloads = [
+  { id: "opencode", label: "OpenCode CLI", url: "https://opencode.ai/docs/#cli" },
+  { id: "devin", label: "Devin CLI", url: "https://devin.ai/cli" },
+  { id: "codex-acp", label: "Codex ACP 适配器", url: "https://github.com/agentclientprotocol/codex-acp#readme" },
+  { id: "claude-agent-acp", label: "Claude Agent ACP 适配器", url: "https://github.com/agentclientprotocol/claude-agent-acp#readme" },
+];
 
 interface SettingsViewProps {
   settings: ExtensionSettings;
@@ -34,6 +41,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [selectedAgentId, setSelectedAgentId] = useState(health?.selectedAgentId ?? "");
   const [reviewing, setReviewing] = useState(false);
   const [connectionOpen, setConnectionOpen] = useState(!health);
+  const [checkingInstalls, setCheckingInstalls] = useState(false);
+  const [installFeedback, setInstallFeedback] = useState("");
   const [testing, setTesting] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ kind: "ok" | "err"; text: string; field?: "url" | "token" } | null>(null);
   const [liveHealth, setLiveHealth] = useState<BridgeHealth | null>(health);
@@ -105,8 +114,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const cannotApply = agentChanged && (!activeAgent?.available || probing ||
     probeData?.agentId !== effectiveAgentId || !probeData?.readOnlyModes.length || !!missingChoice);
 
+  const checkInstalls = async () => {
+    setCheckingInstalls(true);
+    setInstallFeedback("");
+    try {
+      const actual = await fetchBridgeHealth(settings.bridgeUrl, settings.token);
+      setLiveHealth(previous => previous && ({ ...previous, agents: actual.agents }));
+      const count = actual.agents.filter(agent => agent.available).length;
+      setInstallFeedback(count ? `检测到 ${count} 个可用 Agent，可在上方选择。` : "尚未检测到 Agent。请确认安装命令在 Bridge 的 PATH 中可用。");
+    } catch {
+      setInstallFeedback("检测失败。请确认 Bridge 已连接，再重新检测。");
+    } finally {
+      setCheckingInstalls(false);
+    }
+  };
+
   const handleTestAndSave = async () => {
-    if (testing || cannotApply) return;
+    if (testing || checkingInstalls || cannotApply) return;
     if (agentChanged && !reviewing) {
       setReviewing(true);
       setStatusMsg(null);
@@ -232,6 +256,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </span>
           )}
         </div>
+
+        <details className="settings-connection">
+          <summary>下载 ACP Agent</summary>
+          <div className="settings-form">
+            <span className="field-hint">打开官方安装页，按本机系统安装 CLI 或适配器。</span>
+            {agentDownloads.map(({ id, label, url }) => {
+              const agent = paired && liveHealth?.agents.find(item => item.id === id);
+              return (
+                <div className="section-header" key={id} style={{ marginBottom: 0 }}>
+                  <a href={url} target="_blank" rel="noopener noreferrer">
+                    {label} <IconExternalLink size={11} />
+                  </a>
+                  <span className="field-hint">{agent ? (agent.available ? "已安装" : "未检测到") : "待检测"}</span>
+                </div>
+              );
+            })}
+            {paired && liveHealth && (
+              <div>
+                <button type="button" className="btn btn-xs" disabled={checkingInstalls || testing}
+                  onClick={() => void checkInstalls()}>
+                  <IconSync size={11} /> {checkingInstalls ? "正在检测…" : "安装后重新检测"}
+                </button>
+                <div role="status" className="field-hint">{installFeedback}</div>
+              </div>
+            )}
+          </div>
+        </details>
 
         {paired && liveHealth && activeAgent?.available && (
           <div className="acp-options-box">
@@ -382,7 +433,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <button
             className="btn btn-primary"
             type="submit"
-            disabled={testing || cannotApply}
+            disabled={testing || checkingInstalls || cannotApply}
           >
             <IconCheck size={12} /> {testing ? "正在核对…" : reviewing ? "确认应用" : agentChanged ? "核对变更" : "测试并保存"}
           </button>
