@@ -4,7 +4,6 @@ export interface ExtensionSettings {
   bridgeUrl: string;
   token: string;
   preferredLocalPaths: Record<string, string>;
-  allowUnverifiedReadOnly: boolean;
 }
 
 export interface PendingAction {
@@ -25,7 +24,6 @@ export async function loadSettings(): Promise<ExtensionSettings> {
     bridgeUrl: raw.bridgeUrl || DEFAULT_BRIDGE_URL,
     token: raw.token ?? "",
     preferredLocalPaths: raw.preferredLocalPaths ?? {},
-    allowUnverifiedReadOnly: Boolean(raw.allowUnverifiedReadOnly),
   };
 }
 
@@ -56,6 +54,37 @@ export async function saveIssueSession(session: IssueSession): Promise<void> {
 
 export async function clearIssueSession(issueKey: string): Promise<void> {
   await chrome.storage.local.remove(`${SESSION_PREFIX}${issueKey}`);
+}
+
+export interface RecentIssueSummary {
+  key: string;
+  title: string;
+  url: string;
+  versionCount: number;
+  updatedAt: string;
+}
+
+export async function listRecentIssueSessions(limit = 12): Promise<RecentIssueSummary[]> {
+  const all = await chrome.storage.local.get(null);
+  const items: RecentIssueSummary[] = [];
+  for (const [storageKey, val] of Object.entries(all)) {
+    if (!storageKey.startsWith(SESSION_PREFIX) || !val || typeof val !== "object") continue;
+    const sess = val as Partial<IssueSession>;
+    if (!sess.issueSnapshot?.key || !Array.isArray(sess.versions) || sess.versions.length === 0) {
+      continue;
+    }
+    const latest = sess.versions[sess.versions.length - 1]!;
+    items.push({
+      key: sess.issueSnapshot.key,
+      title: sess.issueSnapshot.title,
+      url: sess.issueSnapshot.url,
+      versionCount: sess.versions.length,
+      updatedAt: latest.createdAt,
+    });
+  }
+  return items
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, limit);
 }
 
 export async function consumePendingAction(tabId?: number): Promise<PendingAction | null> {

@@ -2,7 +2,12 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import type { IssueSnapshot, PresearchCandidate, PresearchResult } from "@issue-advisor/shared";
+import type {
+  IssueSnapshot,
+  PresearchCandidate,
+  PresearchMatchLine,
+  PresearchResult,
+} from "@issue-advisor/shared";
 
 const execFileAsync = promisify(execFile);
 
@@ -103,7 +108,25 @@ export async function runPresearch(
     readReadmeExcerpt(snapshotPath),
   ]);
 
-  const fileMatches = new Map<string, Set<string>>();
+  const fileMatches = new Map<
+    string,
+    { terms: Set<string>; lines: Map<number, string> }
+  >();
+
+  // A file mentioned by name need not contain its own path.
+  const paths = terms.filter((term) => term.includes("/") && !path.isAbsolute(term) && !term.split("/").includes(".."));
+  const namedFiles = new Set<string>();
+  if (paths.length) {
+    const { stdout } = await execFileAsync("git", [
+      "-c", "core.fsmonitor=false", "-C", snapshotPath, "--literal-pathspecs",
+      "ls-files", "-z", "--", ...paths,
+    ], { timeout: 2500, maxBuffer: 2 * 1024 * 1024 }).catch(() => ({ stdout: "" }));
+    for (const file of stdout.split("\0")) {
+      if (!paths.includes(file)) continue;
+      namedFiles.add(file);
+      fileMatches.set(file, { terms: new Set([file]), lines: new Map() });
+    }
+  }
 
   await Promise.all(
     terms.map(async (term) => {
@@ -116,21 +139,35 @@ export async function runPresearch(
             "-C",
             snapshotPath,
             "grep",
-            "-l",
+            "-n",
+            "-z",
             "-F",
             "-I",
-            "--max-count=1",
+            "--max-count=3",
             "--",
             term,
           ],
-          { timeout: 2000, maxBuffer: 2 * 1024 * 1024 },
+          { timeout: 2500, maxBuffer: 2 * 1024 * 1024 },
         );
         for (const rawLine of stdout.split(/\r?\n/)) {
-          const filePath = rawLine.trim();
+          if (!rawLine) continue;
+          const parts = rawLine.split("\0");
+          if (parts.length < 3) continue;
+          const filePath = parts[0]?.trim();
+          const lineNum = Number.parseInt(parts[1] ?? "", 10);
+          const snippet = parts.slice(2).join("\0").trim().slice(0, 140);
           if (!filePath) continue;
-          const set = fileMatches.get(filePath) ?? new Set<string>();
-          set.add(term);
-          fileMatches.set(filePath, set);
+          let entry = fileMatches.get(filePath);
+          if (!entry) {
+            entry = { terms: new Set<string>(), lines: new Map<number, string>() };
+            fileMatches.set(filePath, entry);
+          }
+          entry.terms.add(term);
+          if (Number.isInteger(lineNum) && lineNum > 0 && snippet && entry.lines.size < 4) {
+            if (!entry.lines.has(lineNum)) {
+              entry.lines.set(lineNum, snippet);
+            }
+          }
         }
       } catch {
         // git grep exits 1 when no matches; ignore
@@ -139,12 +176,21 @@ export async function runPresearch(
   );
 
   const candidates: PresearchCandidate[] = Array.from(fileMatches.entries())
-    .sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0]))
+    .sort(([pathA, a], [pathB, b]) =>
+      Number(namedFiles.has(pathB)) - Number(namedFiles.has(pathA)) ||
+      b.terms.size - a.terms.size || pathA.localeCompare(pathB))
     .slice(0, 15)
-    .map(([filePath, matched]) => ({
-      path: filePath,
-      matchedTerms: Array.from(matched),
-    }));
+    .map(([filePath, info]) => {
+      const sampleLines: PresearchMatchLine[] = Array.from(info.lines.entries())
+        .sort((a, b) => a[0] - b[0])
+        .slice(0, 3)
+        .map(([line, text]) => ({ line, text }));
+      return {
+        path: filePath,
+        matchedTerms: Array.from(info.terms),
+        sampleLines,
+      };
+    });
 
   return {
     terms,

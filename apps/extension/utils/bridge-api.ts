@@ -1,4 +1,5 @@
 import type {
+  AgentProbeResponse,
   AnalysisResult,
   AnalyzeRequest,
   AnalyzeSseEvent,
@@ -20,7 +21,11 @@ export class BridgeHttpError extends Error {
 }
 
 function normalizeBaseUrl(baseUrl: string): string {
-  return baseUrl.replace(/\/+$/, "");
+  const url = baseUrl.replace(/\/+$/, "");
+  if (!/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(url)) {
+    throw new Error("Bridge 地址必须为 http://127.0.0.1:<端口>");
+  }
+  return url;
 }
 
 function authHeaders(token: string, json = true): Record<string, string> {
@@ -67,13 +72,37 @@ export async function updateSelectedAgent(
   baseUrl: string,
   token: string,
   selectedAgentId: string,
+  agentSessionOptions?: Record<string, string>,
 ): Promise<void> {
+  const payload: {
+    selectedAgentId: string;
+    agentSessionOptions?: Record<string, string>;
+  } = { selectedAgentId };
+  if (agentSessionOptions !== undefined) {
+    payload.agentSessionOptions = agentSessionOptions;
+  }
   const resp = await fetch(`${normalizeBaseUrl(baseUrl)}/api/config`, {
     method: "PUT",
     headers: authHeaders(token, true),
-    body: JSON.stringify({ selectedAgentId }),
+    body: JSON.stringify(payload),
   });
   if (!resp.ok) throw await readError(resp);
+}
+
+export async function probeAgentOptions(
+  baseUrl: string,
+  token: string,
+  agentId: string,
+  forceRefresh = false,
+): Promise<AgentProbeResponse> {
+  const resp = await fetch(`${normalizeBaseUrl(baseUrl)}/api/agent/probe`, {
+    method: "POST",
+    headers: authHeaders(token, true),
+    body: JSON.stringify({ agentId, forceRefresh }),
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!resp.ok) throw await readError(resp);
+  return (await resp.json()) as AgentProbeResponse;
 }
 
 export async function fetchIssueFromBridge(

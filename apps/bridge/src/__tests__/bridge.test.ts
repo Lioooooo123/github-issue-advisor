@@ -249,6 +249,7 @@ describe("Bridge unit tests", () => {
               { path: "src/a..b.ts", line: 1 },
               { path: "src/auth/session.ts", line: 999 },
               { path: "../etc/passwd", line: 1 },
+              { path: "src/auth/session.ts", line: 7 },
             ],
           },
         ],
@@ -265,10 +266,15 @@ describe("Bridge unit tests", () => {
     expect(refs[0]?.githubUrl).toBe(
       `https://github.com/acme/sample-app/blob/${sha}/src/auth/session.ts#L4`,
     );
+    expect(refs[0]?.snippet).toBeTruthy();
+    expect(refs[0]?.snippet?.targetLine).toBe(4);
+    expect(refs[0]?.snippet?.lines.some((l) => l.includes("SessionNotFoundError"))).toBe(true);
     expect(refs[1]?.verified).toBe(true);
     expect(refs[1]?.githubUrl).toContain("src/a..b.ts#L1");
     expect(refs[2]?.verified).toBe(false);
+    expect(refs[2]?.snippet).toBeUndefined();
     expect(refs[3]?.verified).toBe(false);
+    expect(refs[4]?.verified).toBe(false);
 
     // When remoteVerified is false, verified stays true but githubUrl is omitted
     const unverifiedRemote = await verifyAndEnrichResult(
@@ -341,13 +347,23 @@ describe("Bridge unit tests", () => {
     }
   });
 
-  it("presearches candidate files from issue terms", async () => {
+  it("presearches candidate files and sample matching lines from issue terms", async () => {
     const repoDir = path.join(tmpRoot, "presearch-repo");
     await createSampleGitRepo(repoDir);
     const res = await runPresearch(repoDir, makeIssue(1));
     expect(res.candidates[0]?.path).toBe("src/auth/session.ts");
+    expect(res.candidates[0]?.sampleLines.length).toBeGreaterThan(0);
+    expect(res.candidates[0]?.sampleLines[0]?.line).toBe(4);
+    expect(res.candidates[0]?.sampleLines[0]?.text).toContain("SessionNotFoundError");
     expect(res.topLevelEntries).toContain("README.md");
     expect(res.readmeExcerpt).toContain("Sample Auth App");
+
+    const byPath = await runPresearch(repoDir, {
+      ...makeIssue(1), title: "请检查文件", body: "问题位于 `src/a..b.ts`。",
+    });
+    expect(byPath.candidates[0]).toMatchObject({
+      path: "src/a..b.ts", matchedTerms: ["src/a..b.ts"], sampleLines: [],
+    });
   });
 
   it("detects ~/dev, ~/repos, ~/Developer, ~/Documents/GitHub and expands ~ in config paths", async () => {
@@ -419,6 +435,7 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
     let sessionCounter = 0;
     let promptCounter = 0;
     let shouldDirtySnapshotOnNextPrompt = false;
+    let malformedOutput = false;
     let lastCwd = "";
     const permissionDecisions: string[] = [];
 
@@ -543,7 +560,7 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
         });
         await clientCtx.notify(methods.client.session.update, {
           sessionId: params.sessionId,
-          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: v2Json } },
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: malformedOutput ? "invalid" : v2Json } },
         });
         return { stopReason: "end_turn" };
       });
@@ -678,6 +695,19 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
     );
     expect(res2.result.removedSteps[0]?.id).toBe("step-1");
     expect(res2.result.untrustedWarning).toContain("未预期改动");
+
+    malformedOutput = true;
+    const previousCount = promptCounter;
+    const dirtyMalformed = await fetch(`${baseUrl}/api/analyze`, {
+      method: "POST", headers: validHeaders, body: JSON.stringify({ issueSnapshot }),
+    });
+    const dirtyEvents = await parseSseEvents(dirtyMalformed);
+    expect(dirtyEvents).toContainEqual({
+      event: "error", data: expect.objectContaining({ code: "snapshot_dirty" }),
+    });
+    expect(promptCounter).toBe(previousCount + 1);
+    await expect(fs.stat(lastCwd)).rejects.toThrow();
+
   });
 
   it("forces timeout when agent ignores cancel and recovers for the next run (H1)", async () => {
@@ -1059,5 +1089,192 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
     };
     expect(errEv?.code).toBe("agent_auth_required");
     expect(errEv?.hint).toContain("切换");
+  });
+
+  it("probes non-mode ACP session options, rejects HTTP mode override, and applies safe speed/model overrides", async () => {
+    const workspaceDir = path.join(tmpRoot, "workspace-options");
+    const repoDir = path.join(workspaceDir, "sample-app");
+    await createSampleGitRepo(repoDir);
+
+    const setCalls: Array<{ configId: string; value: string }> = [];
+
+    let offerReadOnly = true;
+    let invalidateDuringSetup = false;
+    let promptCount = 0;
+    const optionsAgent = agent({ name: "options-agent" })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: PROTOCOL_VERSION,
+        agentCapabilities: {},
+      }))
+      .onRequest(methods.agent.session.new, () => ({
+        sessionId: `sess-opt-${setCalls.length}`,
+        configOptions: [
+          {
+            id: "mode",
+            name: "Mode",
+            category: "mode",
+            type: "select",
+            currentValue: "accept-edits",
+            options: [
+              { value: "accept-edits", name: "Code" },
+              ...(offerReadOnly ? [{ value: "ask", name: "Ask" }] : []),
+            ],
+          },
+          {
+            id: "speed",
+            name: "Speed",
+            category: "model_config",
+            type: "select",
+            currentValue: "standard",
+            options: [
+              { value: "standard", name: "Standard" },
+              { value: "ultrafast", name: "Ultrafast" },
+            ],
+          },
+        ],
+      }))
+      .onRequest(methods.agent.session.setConfigOption, async ({ params, client: clientCtx }) => {
+        if (invalidateDuringSetup && params.configId === "speed") {
+          await clientCtx.notify(methods.client.session.update, {
+            sessionId: params.sessionId,
+            update: { sessionUpdate: "current_mode_update", currentModeId: "accept-edits" },
+          });
+        }
+        setCalls.push({ configId: params.configId, value: String(params.value) });
+        return {
+          configOptions: [
+            {
+              id: "mode",
+              name: "Mode",
+              category: "mode",
+              type: "select",
+              currentValue: params.configId === "mode" ? String(params.value) : "ask",
+              options: [
+                { value: "accept-edits", name: "Code" },
+                { value: "ask", name: "Ask" },
+              ],
+            },
+            {
+              id: "speed",
+              name: "Speed",
+              category: "model_config",
+              type: "select",
+              currentValue: params.configId === "speed" ? String(params.value) : "standard",
+              options: [
+                { value: "standard", name: "Standard" },
+                { value: "ultrafast", name: "Ultrafast" },
+              ],
+            },
+          ],
+        };
+      })
+      .onRequest(methods.agent.session.prompt, async ({ params, client: clientCtx }) => {
+        promptCount++;
+        await clientCtx.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: JSON.stringify({
+                summary: "ok",
+                referencedFiles: [],
+                steps: [{ id: "step-1", text: "check", codeRefs: [{ path: "src/auth/session.ts", line: 4 }] }],
+                removedSteps: [],
+                openQuestions: [],
+                changeNote: null,
+              }),
+            },
+          },
+        });
+        return { stopReason: "end_turn" };
+      });
+
+    const token = "g".repeat(64);
+    handle = await startBridgeServer({
+      port: 0,
+      token,
+      config: {
+        port: 0,
+        selectedAgentId: "devin",
+        scanRoots: [workspaceDir],
+        repoOverrides: {},
+        customAgents: {},
+        initialTimeoutMs: 10_000,
+        followUpTimeoutMs: 10_000,
+      },
+      transportFactory: () => ({ target: optionsAgent }),
+    });
+
+    const baseUrl = `http://127.0.0.1:${handle.port}`;
+    const headers = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+      Origin: `chrome-extension://${FIXED_EXTENSION_ID}`,
+    };
+
+    // 1. Probe returns `speed` and NEVER exposes `mode`
+    const probeResp = await fetch(`${baseUrl}/api/agent/probe`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ agentId: "devin" }),
+    });
+    expect(probeResp.status).toBe(200);
+    const probeData = (await probeResp.json()) as {
+      agentId: string;
+      options: Array<{ id: string }>;
+      readOnlyModes: string[];
+    };
+    expect(probeData.options.map((o) => o.id)).toEqual(["speed"]);
+    expect(probeData.readOnlyModes).toEqual(["ask"]);
+
+    // 2. Attempting to override `mode` over HTTP MUST be rejected with 400!
+    const badPut = await fetch(`${baseUrl}/api/config`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        selectedAgentId: "devin",
+        agentSessionOptions: { mode: "accept-edits" },
+      }),
+    });
+    expect(badPut.status).toBe(400);
+
+    // 3. Safe non-mode option `speed: ultrafast` is accepted and applied during analysis
+    const goodPut = await fetch(`${baseUrl}/api/config`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        selectedAgentId: "devin",
+        agentSessionOptions: { speed: "ultrafast" },
+      }),
+    });
+    expect(goodPut.status).toBe(200);
+
+    const analyzeResp = await fetch(`${baseUrl}/api/analyze`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ issueSnapshot: makeIssue(91) }),
+    });
+    const events = await parseSseEvents(analyzeResp);
+    expect(events.some((e) => e.event === "result")).toBe(true);
+    expect(setCalls).toContainEqual({ configId: "mode", value: "ask" });
+    expect(setCalls).toContainEqual({ configId: "speed", value: "ultrafast" });
+    invalidateDuringSetup = true;
+    const blocked = await fetch(`${baseUrl}/api/analyze`, {
+      method: "POST", headers, body: JSON.stringify({ issueSnapshot: makeIssue(92) }),
+    });
+    expect(await parseSseEvents(blocked)).toContainEqual({
+      event: "error", data: expect.objectContaining({ code: "readonly_unverified" }),
+    });
+    offerReadOnly = false;
+    invalidateDuringSetup = false;
+    const unsupported = await fetch(`${baseUrl}/api/analyze`, {
+      method: "POST", headers,
+      body: JSON.stringify({ issueSnapshot: makeIssue(93), allowUnverifiedReadOnly: true }),
+    });
+    expect(await parseSseEvents(unsupported)).toContainEqual({
+      event: "error", data: expect.objectContaining({ code: "readonly_unverified" }),
+    });
+    expect(promptCount).toBe(1);
   });
 });

@@ -172,7 +172,7 @@ export async function extractIssueFromTabDom(
       maxChars: number,
       maxComments: number,
       maxCommentChars: number,
-    ): RawDomIssueExtract | null => {
+    ): (RawDomIssueExtract & { pageUrl: string }) | null => {
       const titleSelectors = [
         '[data-testid="issue-title"]',
         'h1[data-component="PH_Title"] bdi',
@@ -278,12 +278,12 @@ export async function extractIssueFromTabDom(
         if (text && text.length <= 60) labels.add(text);
       }
 
-      return { title, body, labels: Array.from(labels), comments, truncated };
+      return { pageUrl: location.href, title, body, labels: Array.from(labels), comments, truncated };
     },
   });
 
   const raw = injected[0]?.result;
-  if (!raw) return null;
+  if (!raw || parseGitHubIssueUrl(raw.pageUrl)?.key !== parsed.key) return null;
 
   return {
     key: parsed.key,

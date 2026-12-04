@@ -19,6 +19,8 @@ import {
 import {
   buildRepairPrompt,
   parseAnalysisResult,
+  type AgentProbeResponse,
+  type AgentSessionOption,
   type AnalysisResult,
   type AnalyzeErrorCode,
 } from "@issue-advisor/shared";
@@ -230,6 +232,7 @@ interface SessionEntry {
   sessionId: string;
   snapshotPath: string;
   readOnlyModeApplied: string | null;
+  appliedOptionsSig: string;
   busy: boolean;
   invalidated: boolean;
 }
@@ -341,6 +344,73 @@ function extractToolFilePaths(update: SessionUpdate): string[] {
     }
   }
   return paths;
+}
+
+function extractNonModeSelectOptions(sessionResp: NewSessionResponse): AgentSessionOption[] {
+  const out: AgentSessionOption[] = [];
+  for (const opt of sessionResp.configOptions ?? []) {
+    if (opt.type !== "select") continue;
+    // Security invariant: NEVER expose mode selector as a user-mutable session option
+    if (opt.category === "mode" || opt.id.toLowerCase() === "mode") continue;
+    const flatChoices: Array<{ value: string; name: string; description?: string }> = [];
+    for (const o of opt.options ?? []) {
+      if ("value" in o && typeof o.value === "string") {
+        flatChoices.push({
+          value: o.value,
+          name: typeof o.name === "string" ? o.name : o.value,
+          description: typeof o.description === "string" ? o.description : undefined,
+        });
+      } else if ("options" in o && Array.isArray(o.options)) {
+        for (const inner of o.options) {
+          if (typeof inner.value === "string") {
+            flatChoices.push({
+              value: inner.value,
+              name: typeof inner.name === "string" ? inner.name : inner.value,
+              description: typeof inner.description === "string" ? inner.description : undefined,
+            });
+          }
+        }
+      }
+    }
+    if (flatChoices.length > 0) {
+      out.push({
+        id: opt.id,
+        name: typeof opt.name === "string" ? opt.name : opt.id,
+        category: typeof opt.category === "string" ? opt.category : undefined,
+        currentValue: opt.currentValue,
+        options: flatChoices,
+      });
+    }
+  }
+  return out;
+}
+
+function extractAvailableReadOnlyModes(
+  sessionResp: NewSessionResponse,
+  candidates: string[],
+): string[] {
+  const found = new Set<string>();
+  const modeConfig = (sessionResp.configOptions ?? []).find(
+    (opt) => opt.type === "select" && (opt.category === "mode" || opt.id === "mode"),
+  );
+  if (modeConfig && modeConfig.type === "select") {
+    for (const o of modeConfig.options ?? []) {
+      if ("value" in o && typeof o.value === "string" && candidates.includes(o.value)) {
+        found.add(o.value);
+      } else if ("options" in o && Array.isArray(o.options)) {
+        for (const inner of o.options) {
+          if (typeof inner.value === "string" && candidates.includes(inner.value)) {
+            found.add(inner.value);
+          }
+        }
+      }
+    }
+  }
+  if (modeConfig) return Array.from(found);
+  for (const m of sessionResp.modes?.availableModes ?? []) {
+    if (candidates.includes(m.id)) found.add(m.id);
+  }
+  return Array.from(found);
 }
 
 export interface AcpClientPoolOptions {
@@ -629,8 +699,7 @@ export class AcpClientPool {
     sessionId: string,
     sessionResp: NewSessionResponse,
     spec: AgentRuntimeSpec,
-    allowUnverifiedReadOnly: boolean,
-  ): Promise<string | null> {
+  ): Promise<string> {
     const candidates = spec.readOnlyModeCandidates;
 
     // 1. Prefer modern ACP configOptions (category === "mode" || id === "mode")
@@ -674,7 +743,7 @@ export class AcpClientPool {
 
     // 2. Fallback to legacy ACP session.modes
     const legacyModes = sessionResp.modes;
-    if (legacyModes && Array.isArray(legacyModes.availableModes)) {
+    if (!modeConfig && legacyModes && Array.isArray(legacyModes.availableModes)) {
       const availableIds = legacyModes.availableModes.map((m) => m.id);
       const target = candidates.find((c) => availableIds.includes(c));
       if (target) {
@@ -690,15 +759,91 @@ export class AcpClientPool {
       }
     }
 
-    if (allowUnverifiedReadOnly) {
-      return null;
-    }
-
     throw new BridgeAcpError(
       "readonly_unverified",
       `Agent (${spec.label}) 未提供可验证的只读模式（期望：${candidates.join(" / ")}）`,
-      "为保护本机安全，默认阻止运行。你可在面板中切换已验证的只读 Agent，或勾选「允许未验证只读模式」后再试。",
+      "请在设置中切换到支持只读模式的 Agent。",
     );
+  }
+
+  /**
+   * Probes an ACP Agent's selectable non-mode session configOptions (e.g. model, speed,
+   * thought_level) using an empty CWD so no user repository is touched.
+   */
+  async probeAgentOptions(spec: AgentRuntimeSpec): Promise<AgentProbeResponse> {
+    const emptyCwd = getEmptyCwdDir();
+    await fsPromises.mkdir(emptyCwd, { recursive: true, mode: 0o700 });
+    const emptyReal = await fsPromises.realpath(emptyCwd).catch(() => emptyCwd);
+    const proc = await this.getOrStartProcess(spec);
+
+    const newResp = await proc.connection.agent.request(methods.agent.session.new, {
+      cwd: emptyReal,
+      mcpServers: [],
+    });
+
+    const options = extractNonModeSelectOptions(newResp);
+    const readOnlyModes = extractAvailableReadOnlyModes(newResp, spec.readOnlyModeCandidates);
+
+    // Best-effort close probe session if agent supports it (ignore unsupported method errors)
+    const sessionMethods = methods.agent.session as Record<string, string>;
+    if (sessionMethods.close) {
+      await proc.connection.agent
+        .request(sessionMethods.close as never, { sessionId: newResp.sessionId } as never)
+        .catch(() => {});
+    }
+
+    return {
+      agentId: spec.id,
+      options,
+      readOnlyModes,
+    };
+  }
+
+  /**
+   * Applies user-configured non-mode ACP session options (e.g. model, speed, thought_level)
+   * strictly AFTER read-only mode has been established, and verifies mode never escapes.
+   */
+  private async applySafeSessionOptions(
+    proc: ManagedProcess,
+    sessionId: string,
+    sessionResp: NewSessionResponse,
+    spec: AgentRuntimeSpec,
+    requestedOptions: Record<string, string> | undefined,
+    appliedMode: string,
+  ): Promise<void> {
+    if (!requestedOptions) return;
+    const originalMode = sessionResp.configOptions?.find((opt) => opt.category === "mode" || opt.id === "mode");
+    const safeCatalog = extractNonModeSelectOptions(sessionResp);
+    const catalogById = new Map(safeCatalog.map((o) => [o.id, o]));
+
+    for (const [optId, rawVal] of Object.entries(requestedOptions)) {
+      if (optId.toLowerCase() === "mode") continue;
+      const optDef = catalogById.get(optId);
+      if (!optDef) continue;
+      const desired = rawVal.trim();
+      if (!desired || desired === optDef.currentValue) continue;
+      if (!optDef.options.some((choice) => choice.value === desired)) continue;
+
+      const setResp = await proc.connection.agent.request(methods.agent.session.setConfigOption, {
+        sessionId,
+        configId: optId,
+        value: desired,
+      });
+
+      // Re-verify read-only mode invariant wasn't perturbed by changing another configOption
+      const modeOpt = (setResp.configOptions ?? []).find(
+        (opt) => opt.type === "select" && (opt.category === "mode" || opt.id === "mode"),
+      );
+      if (
+        (originalMode && (modeOpt?.id !== originalMode.id || modeOpt?.currentValue !== appliedMode)) ||
+        (modeOpt && !spec.readOnlyModeCandidates.includes(String(modeOpt.currentValue)))
+      ) {
+        throw new BridgeAcpError(
+          "readonly_unverified",
+          `应用会话选项 ${optId}=${desired} 后只读模式无法确认（${modeOpt?.currentValue ?? "未知"}），已中止分析。`,
+        );
+      }
+    }
   }
 
   async runAnalysisPrompt(params: {
@@ -707,8 +852,9 @@ export class AcpClientPool {
     snapshotPath: string;
     promptText: string;
     timeoutMs: number;
-    allowUnverifiedReadOnly: boolean;
+    sessionOptions?: Record<string, string>;
     signal?: AbortSignal;
+    checkSnapshotAfterPrompt: () => Promise<string | null>;
     callbacks?: RunPromptCallbacks;
   }): Promise<RunPromptOutput> {
     const {
@@ -717,7 +863,7 @@ export class AcpClientPool {
       snapshotPath,
       promptText,
       timeoutMs,
-      allowUnverifiedReadOnly,
+      sessionOptions,
       signal,
       callbacks,
     } = params;
@@ -750,12 +896,19 @@ export class AcpClientPool {
         throw new BridgeAcpError("analysis_cancelled", "分析已取消");
       }
 
-      // M6: Reuse session ONLY if snapshot matches, not invalidated, and readOnly policy still satisfied
+      const optionsSig = JSON.stringify(
+        Object.entries(sessionOptions ?? {})
+          .filter(([k]) => k.toLowerCase() !== "mode")
+          .sort(([a], [b]) => a.localeCompare(b)),
+      );
+
+      // M6: Reuse session ONLY if snapshot & session options match, not invalidated, and readOnly policy still satisfied
       const canReuse =
         Boolean(sessionEntry) &&
         !sessionEntry!.invalidated &&
         sessionEntry!.snapshotPath === snapshotOriginalRoot &&
-        (sessionEntry!.readOnlyModeApplied !== null || allowUnverifiedReadOnly);
+        sessionEntry!.appliedOptionsSig === optionsSig &&
+        sessionEntry!.readOnlyModeApplied !== null;
 
       if (!canReuse) {
         const newResp = await proc.connection.agent.request(methods.agent.session.new, {
@@ -763,22 +916,30 @@ export class AcpClientPool {
           mcpServers: [],
         });
 
-        const appliedMode = await this.ensureReadOnlyMode(
-          proc,
-          newResp.sessionId,
-          newResp,
-          spec,
-          allowUnverifiedReadOnly,
-        );
-
         sessionEntry = {
           sessionId: newResp.sessionId,
           snapshotPath: snapshotOriginalRoot,
-          readOnlyModeApplied: appliedMode,
+          readOnlyModeApplied: null,
+          appliedOptionsSig: optionsSig,
           busy: false,
           invalidated: false,
         };
         proc.issueSessions.set(issueKey, sessionEntry);
+        try {
+          sessionEntry.readOnlyModeApplied = await this.ensureReadOnlyMode(
+            proc, newResp.sessionId, newResp, spec,
+          );
+          await this.applySafeSessionOptions(
+            proc, newResp.sessionId, newResp, spec, sessionOptions,
+            sessionEntry.readOnlyModeApplied,
+          );
+          if (sessionEntry.invalidated) {
+            throw new BridgeAcpError("readonly_unverified", "配置会话期间 Agent 离开了只读模式。");
+          }
+        } catch (error) {
+          proc.issueSessions.delete(issueKey);
+          throw error;
+        }
       }
 
       sessionEntry!.busy = true;
@@ -849,6 +1010,7 @@ export class AcpClientPool {
       }, timeoutMs);
       timer.unref();
 
+      let snapshotWarning: string | null = null;
       const executePrompt = async (
         text: string,
       ): Promise<{ afterLastTool: string; allText: string }> => {
@@ -909,6 +1071,8 @@ export class AcpClientPool {
           throw new BridgeAcpError("internal_error", `ACP 执行失败：${msg}`);
         } finally {
           resolveHardDeadline = null;
+          snapshotWarning = await params.checkSnapshotAfterPrompt();
+          if (snapshotWarning) sessionEntry!.invalidated = true;
         }
 
         if (timedOut) throw timeoutErr;
@@ -937,7 +1101,7 @@ export class AcpClientPool {
 
       try {
         const buildSecurityWarnings = (): string[] => {
-          const warnings: string[] = [];
+          const warnings: string[] = snapshotWarning ? [snapshotWarning] : [];
           if (collector.outOfScopePaths.size > 0) {
             warnings.push(
               `检测到 Agent 尝试访问隔离快照外路径（${Array.from(collector.outOfScopePaths).slice(0, 3).join(", ")}），已触发拦截。`,
@@ -971,6 +1135,8 @@ export class AcpClientPool {
             securityWarnings: warningsAfterFirst,
           };
         }
+
+        if (snapshotWarning) throw new BridgeAcpError("snapshot_dirty", snapshotWarning);
 
         // Single repair turn inside the same ACP session
         callbacks?.onRepairing?.(parsedFirst.error);

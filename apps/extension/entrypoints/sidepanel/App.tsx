@@ -2,11 +2,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   LARGE_REPO_WARNING_KB,
   formatAnalysisAsMarkdown,
+  formatClarificationComment,
+  formatCodingAgentPrompt,
   parseGitHubIssueUrl,
   type AnalysisResult,
   type AnalyzeErrorCode,
   type AnalyzeSseEvent,
   type BridgeHealth,
+  type CodeRef,
   type IssueSession,
   type IssueSnapshot,
   type PresearchCandidate,
@@ -27,13 +30,16 @@ import {
   resolveRepo,
 } from "../../utils/bridge-api.js";
 import { extractIssueFromTabDom } from "../../utils/dom-extractor.js";
+import { InlineMarkdown } from "../../utils/inline-markdown.js";
 import {
   consumePendingAction,
+  listRecentIssueSessions,
   loadIssueSession,
   loadSettings,
   saveIssueSession,
   saveSettings,
   type ExtensionSettings,
+  type RecentIssueSummary,
 } from "../../utils/storage.js";
 import { SettingsView } from "./SettingsView.js";
 import {
@@ -41,15 +47,18 @@ import {
   IconCheck,
   IconChevronDown,
   IconChevronRight,
+  IconComment,
   IconCopy,
   IconExternalLink,
   IconFileCode,
   IconGear,
   IconGitBranch,
+  IconHistory,
   IconIssueOpened,
   IconKebab,
   IconReply,
   IconRepo,
+  IconSparkle,
   IconSync,
 } from "./icons.js";
 
@@ -66,6 +75,7 @@ interface ActiveProgressState {
   stageMessage: string;
   currentFile?: string;
   filesReadCount: number;
+  readFiles: string[];
   candidates: PresearchCandidate[];
   startedAt: number;
 }
@@ -78,7 +88,6 @@ interface RunAnalysisOptions {
   supplement: string | null;
   repoModePreference?: "auto" | "issue_only";
   selectedLocalPath?: string;
-  allowUnverifiedReadOnly?: boolean;
   forceFreshSnapshot?: boolean;
 }
 
@@ -105,6 +114,10 @@ function mergeRunResultIntoSession(
   const nextSession: IssueSession = {
     issueSnapshot: payload.supplement && existing ? existing.issueSnapshot : payload.issueSnapshot,
     acpSessionId: payload.acpSessionId,
+    completedStepIds: payload.supplement
+      ? existing?.completedStepIds?.filter((id) =>
+          payload.result.steps.some((step) => step.id === id && step.change !== "modified"))
+      : [],
     versions: [
       ...baseVersions,
       {
@@ -142,8 +155,11 @@ export const App: React.FC = () => {
   const [contextExpanded, setContextExpanded] = useState(false);
   const [resolvedExpanded, setResolvedExpanded] = useState(false);
   const [expandedPrevSteps, setExpandedPrevSteps] = useState<Record<string, boolean>>({});
+  const [openSnippets, setOpenSnippets] = useState<Record<string, CodeRef | null>>({});
   const [versionMenuOpen, setVersionMenuOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [historyMenuOpen, setHistoryMenuOpen] = useState(false);
+  const [recentIssues, setRecentIssues] = useState<RecentIssueSummary[]>([]);
 
   const [progress, setProgress] = useState<ActiveProgressState | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -154,7 +170,7 @@ export const App: React.FC = () => {
 
   const [supplementText, setSupplementText] = useState("");
   const [composerFocused, setComposerFocused] = useState(false);
-  const [copiedFlag, setCopiedFlag] = useState(false);
+  const [copiedMode, setCopiedMode] = useState<"markdown" | "agent" | "clarify" | null>(null);
   const [copiedCmdFlag, setCopiedCmdFlag] = useState(false);
 
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -196,18 +212,20 @@ export const App: React.FC = () => {
 
   // Close open popovers on outside click or Escape
   useEffect(() => {
-    if (!versionMenuOpen && !moreMenuOpen) return;
+    if (!versionMenuOpen && !moreMenuOpen && !historyMenuOpen) return;
     const handlePointerDown = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
       if (!target?.closest(".menu-wrap")) {
         setVersionMenuOpen(false);
         setMoreMenuOpen(false);
+        setHistoryMenuOpen(false);
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setVersionMenuOpen(false);
         setMoreMenuOpen(false);
+        setHistoryMenuOpen(false);
       }
     };
     document.addEventListener("mousedown", handlePointerDown);
@@ -216,7 +234,7 @@ export const App: React.FC = () => {
       document.removeEventListener("mousedown", handlePointerDown);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [moreMenuOpen, versionMenuOpen]);
+  }, [historyMenuOpen, moreMenuOpen, versionMenuOpen]);
 
   const checkBridge = useCallback(async (cfg: ExtensionSettings): Promise<BridgeHealth | null> => {
     setConnState("checking");
@@ -308,6 +326,7 @@ export const App: React.FC = () => {
                   runId: event.runId,
                   stageMessage: `已启动 ${event.agentLabel}`,
                   filesReadCount: 0,
+                  readFiles: [],
                   candidates: [],
                   startedAt: Date.now(),
                 },
@@ -320,16 +339,20 @@ export const App: React.FC = () => {
           setProgress((prev) => (prev ? { ...prev, candidates: event.candidates } : prev));
         } else if (event.type === "tool_activity") {
           if (!isStillCurrent) return;
-          setProgress((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  stageMessage: event.filePath ? `正在读 ${event.filePath}` : event.title,
-                  currentFile: event.filePath ?? prev.currentFile,
-                  filesReadCount: event.filesReadCount,
-                }
-              : prev,
-          );
+          setProgress((prev) => {
+            if (!prev) return prev;
+            const nextFiles =
+              event.filePath && !prev.readFiles.includes(event.filePath)
+                ? [...prev.readFiles, event.filePath].slice(-12)
+                : prev.readFiles;
+            return {
+              ...prev,
+              stageMessage: event.filePath ? `正在读 ${event.filePath}` : event.title,
+              currentFile: event.filePath ?? prev.currentFile,
+              filesReadCount: event.filesReadCount,
+              readFiles: nextFiles,
+            };
+          });
         } else if (event.type === "result") {
           // Always persist result to storage even if user navigated away (M3),
           // then update React state ONLY if still viewing the same issue & stream token.
@@ -420,6 +443,7 @@ export const App: React.FC = () => {
         runId: params.runId ?? null,
         stageMessage: "已重新连接到进行中的分析...",
         filesReadCount: 0,
+        readFiles: [],
         candidates: [],
         startedAt: Date.now(),
       });
@@ -487,9 +511,11 @@ export const App: React.FC = () => {
       setProgress(null);
       setRepoInfo(null);
       setExpandedPrevSteps({});
+      setOpenSnippets({});
       setContextExpanded(false);
       setVersionMenuOpen(false);
       setMoreMenuOpen(false);
+      setHistoryMenuOpen(false);
 
       if (!parsed) {
         currentIssueKeyRef.current = null;
@@ -566,6 +592,7 @@ export const App: React.FC = () => {
         runId: null,
         stageMessage: "正在读取 Issue 内容...",
         filesReadCount: 0,
+        readFiles: [],
         candidates: [],
         startedAt: Date.now(),
       });
@@ -615,8 +642,6 @@ export const App: React.FC = () => {
             previousResult,
             selectedLocalPath: chosenLocalPath,
             repoModePreference: opts.repoModePreference ?? "auto",
-            allowUnverifiedReadOnly:
-              opts.allowUnverifiedReadOnly ?? opts.cfg.allowUnverifiedReadOnly,
           },
           onEvent,
           streamAbort.signal,
@@ -825,22 +850,58 @@ export const App: React.FC = () => {
     }, 20);
   };
 
-  const handleCopyMarkdown = async () => {
+  const handleCopyExport = async (mode: "markdown" | "agent" | "clarify") => {
     if (!session || !currentVersion) return;
     const supplements = session.versions
       .slice(0, viewingVersionIdx + 1)
       .map((v) => v.supplement)
       .filter((s): s is string => Boolean(s));
-    const md = formatAnalysisAsMarkdown(
-      session.issueSnapshot,
-      currentVersion.result,
-      currentVersion.repoContext,
-      currentVersion.version,
-      supplements,
-    );
-    await navigator.clipboard.writeText(md);
-    setCopiedFlag(true);
-    window.setTimeout(() => setCopiedFlag(false), 1800);
+    const text =
+      mode === "agent"
+        ? formatCodingAgentPrompt(
+            session.issueSnapshot,
+            currentVersion.result,
+            currentVersion.repoContext,
+            supplements,
+          )
+        : mode === "clarify"
+          ? formatClarificationComment(session.issueSnapshot, currentVersion.result)
+          : formatAnalysisAsMarkdown(
+              session.issueSnapshot,
+              currentVersion.result,
+              currentVersion.repoContext,
+              currentVersion.version,
+              supplements,
+            );
+    await navigator.clipboard.writeText(text);
+    setCopiedMode(mode);
+    window.setTimeout(() => setCopiedMode((cur) => (cur === mode ? null : cur)), 1800);
+  };
+
+  const handleToggleStepCompleted = async (stepId: string) => {
+    if (!session) return;
+    const current = new Set(session.completedStepIds ?? []);
+    if (current.has(stepId)) {
+      current.delete(stepId);
+    } else {
+      current.add(stepId);
+    }
+    const nextSession: IssueSession = {
+      ...session,
+      completedStepIds: Array.from(current),
+    };
+    setSession(nextSession);
+    await saveIssueSession(nextSession);
+  };
+
+  const handleOpenHistoryMenu = async () => {
+    if (historyMenuOpen) {
+      setHistoryMenuOpen(false);
+      return;
+    }
+    const items = await listRecentIssueSessions(12);
+    setRecentIssues(items);
+    setHistoryMenuOpen(true);
   };
 
   const handleSelectLocalCandidate = async (localPath: string) => {
@@ -915,6 +976,55 @@ export const App: React.FC = () => {
             </>
           ) : (
             <span className="topbar-title">GitHub Issue Advisor (ACP)</span>
+          )}
+        </div>
+        <div className="menu-wrap">
+          <button
+            className="icon-btn"
+            type="button"
+            title="最近分析记录"
+            onClick={() => void handleOpenHistoryMenu()}
+          >
+            <IconHistory size={15} />
+          </button>
+          {historyMenuOpen && (
+            <div className="menu-popover top-anchor" style={{ minWidth: 240 }}>
+              <div
+                style={{
+                  padding: "4px 8px",
+                  fontSize: 11,
+                  fontWeight: 600,
+                  color: "var(--fg-muted)",
+                }}
+              >
+                最近分析过的 Issue
+              </div>
+              {recentIssues.length === 0 ? (
+                <div style={{ padding: "8px", fontSize: 12, color: "var(--fg-muted)" }}>
+                  暂无历史分析记录
+                </div>
+              ) : (
+                recentIssues.map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    className={`menu-item ${item.key === parsedIssue?.key ? "active" : ""}`}
+                    onClick={() => {
+                      setHistoryMenuOpen(false);
+                      setView("main");
+                      if (settings) {
+                        void loadOrRecoverIssue(item.url, settings, health);
+                      }
+                    }}
+                  >
+                    <strong>
+                      {item.key} · v{item.versionCount}
+                    </strong>
+                    <span className="menu-sub">{item.title}</span>
+                  </button>
+                ))
+              )}
+            </div>
           )}
         </div>
         <button
@@ -1238,13 +1348,6 @@ export const App: React.FC = () => {
                       >
                         切换已验证 Agent
                       </button>
-                      <button
-                        className="btn"
-                        type="button"
-                        onClick={() => handleRetryLast({ allowUnverifiedReadOnly: true })}
-                      >
-                        仍继续运行（受快照隔离保护）
-                      </button>
                     </>
                   ) : (
                     <>
@@ -1323,8 +1426,9 @@ export const App: React.FC = () => {
               )}
 
             {progress && (
-              <>
+              <div className="activity-feed">
                 <div className="progress-strip">
+                  <span className="pulse-dot" />
                   <span className="progress-text">
                     {progress.stageMessage}
                     {progress.filesReadCount > 0 ? ` · ${progress.filesReadCount} 文件` : ""}
@@ -1339,20 +1443,38 @@ export const App: React.FC = () => {
                   </button>
                 </div>
 
+                {progress.readFiles.length > 0 && (
+                  <div className="card">
+                    <div className="section-title" style={{ marginBottom: 6 }}>
+                      <IconFileCode size={12} /> Agent 已实时查阅（{progress.readFiles.length}）
+                    </div>
+                    <div className="activity-file-list">
+                      {progress.readFiles.map((filePath) => (
+                        <span key={filePath} className="code-chip" title={filePath}>
+                          {filePath}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {progress.candidates.length > 0 && (
                   <div className="card">
                     <div className="section-title" style={{ marginBottom: 6 }}>
                       <IconFileCode size={12} /> 预检索候选文件（{progress.candidates.length}）
                     </div>
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
-                      {progress.candidates.slice(0, 8).map((c) => (
-                        <span
-                          key={c.path}
-                          className="code-chip"
-                          title={c.matchedTerms.join(", ")}
-                        >
-                          {c.path}
-                        </span>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                      {progress.candidates.slice(0, 6).map((c) => (
+                        <div key={c.path} className="presearch-hit">
+                          <span className="presearch-hit-path" title={c.matchedTerms.join(", ")}>
+                            {c.path}
+                          </span>
+                          {c.sampleLines?.[0] && (
+                            <span className="presearch-hit-line">
+                              L{c.sampleLines[0].line}: {c.sampleLines[0].text}
+                            </span>
+                          )}
+                        </div>
                       ))}
                     </div>
                   </div>
@@ -1368,7 +1490,7 @@ export const App: React.FC = () => {
                     <div className="skeleton-block" style={{ width: "100%", height: 34 }} />
                   </div>
                 )}
-              </>
+              </div>
             )}
 
             {currentVersion && session && (
@@ -1441,7 +1563,7 @@ export const App: React.FC = () => {
                   <div className="change-banner">
                     <div>
                       <strong>本次调整：</strong>
-                      {currentVersion.result.changeNote}
+                      <InlineMarkdown text={currentVersion.result.changeNote} />
                     </div>
                   </div>
                 )}
@@ -1450,15 +1572,32 @@ export const App: React.FC = () => {
                   <div className="section-header">
                     <span className="section-title">问题摘要</span>
                   </div>
-                  <p className="summary-text">{currentVersion.result.summary}</p>
+                  <p className="summary-text">
+                    <InlineMarkdown text={currentVersion.result.summary} />
+                  </p>
                 </section>
 
                 <section>
-                  <div className="section-header">
-                    <span className="section-title">
-                      建议处理步骤（{currentVersion.result.steps.length}）
-                    </span>
-                  </div>
+                  {(() => {
+                    const completedSet = new Set(session.completedStepIds ?? []);
+                    const doneCount = currentVersion.result.steps.filter((s) =>
+                      completedSet.has(s.id),
+                    ).length;
+                    return (
+                      <div className="section-header">
+                        <span className="section-title">
+                          建议处理步骤（
+                          {doneCount > 0
+                            ? `${doneCount}/${currentVersion.result.steps.length}`
+                            : currentVersion.result.steps.length}
+                          ）
+                        </span>
+                        <span style={{ fontSize: 11, color: "var(--fg-subtle)" }}>
+                          点击序号打卡 · 点击代码行就地预览
+                        </span>
+                      </div>
+                    );
+                  })()}
                   <div className="step-list">
                     {currentVersion.result.steps.map((step, idx) => {
                       const cls =
@@ -1467,12 +1606,29 @@ export const App: React.FC = () => {
                           : step.change === "modified"
                             ? "is-modified"
                             : "";
+                      const isDone = (session.completedStepIds ?? []).includes(step.id);
                       const showPrev = Boolean(expandedPrevSteps[step.id]);
+                      const snippetKey = JSON.stringify([session.issueSnapshot.key, currentVersion.runId ?? currentVersion.createdAt, step.id]);
+                      const selectedRef = openSnippets[snippetKey];
+                      const activeSnippetRef = step.codeRefs.find((ref) =>
+                        selectedRef && ref.path === selectedRef.path && ref.line === selectedRef.line);
                       return (
-                        <div key={step.id} className={`step-card ${cls}`}>
+                        <div
+                          key={step.id}
+                          className={`step-card ${cls} ${isDone ? "is-completed" : ""}`}
+                        >
                           <div className="step-head">
-                            <span className="step-num">{idx + 1}</span>
-                            <div className="step-body">{step.text}</div>
+                            <button
+                              type="button"
+                              className={`step-num ${isDone ? "checked" : ""}`}
+                              title={isDone ? "取消完成标记" : "标记此步骤已完成"}
+                              onClick={() => void handleToggleStepCompleted(step.id)}
+                            >
+                              {isDone ? <IconCheck size={10} /> : idx + 1}
+                            </button>
+                            <div className="step-body">
+                              <InlineMarkdown text={step.text} />
+                            </div>
                             {step.change === "added" && (
                               <span className="badge badge-added">新增</span>
                             )}
@@ -1483,7 +1639,9 @@ export const App: React.FC = () => {
 
                           {step.reason &&
                             (step.change === "added" || step.change === "modified") && (
-                              <div className="step-reason">因补充：{step.reason}</div>
+                              <div className="step-reason">
+                                因补充：<InlineMarkdown text={step.reason} />
+                              </div>
                             )}
 
                           {step.change === "modified" && step.previousText && (
@@ -1500,7 +1658,11 @@ export const App: React.FC = () => {
                               >
                                 {showPrev ? "收起调整前原文" : "查看调整前原文"}
                               </button>
-                              {showPrev && <div className="diff-prev-box">{step.previousText}</div>}
+                              {showPrev && (
+                                <div className="diff-prev-box">
+                                  <InlineMarkdown text={step.previousText} />
+                                </div>
+                              )}
                             </>
                           )}
 
@@ -1508,6 +1670,45 @@ export const App: React.FC = () => {
                             <div className="code-refs">
                               {step.codeRefs.map((ref, rIdx) => {
                                 const label = ref.line ? `${ref.path}:${ref.line}` : ref.path;
+                                const isOpen =
+                                  activeSnippetRef?.path === ref.path &&
+                                  activeSnippetRef?.line === ref.line;
+
+                                if (ref.snippet && ref.verified !== false) {
+                                  return (
+                                    <span
+                                      key={`${ref.path}-${rIdx}`}
+                                      className={`code-chip-group ${isOpen ? "is-open" : ""}`}
+                                    >
+                                      <button
+                                        type="button"
+                                        className="code-chip-peek"
+                                        title={`点击就地预览 ${label} 源码片段`}
+                                        onClick={() =>
+                                          setOpenSnippets((prev) => ({
+                                            ...prev,
+                                            [snippetKey]: isOpen ? null : ref,
+                                          }))
+                                        }
+                                      >
+                                        <IconFileCode size={11} />
+                                        <span>{label}</span>
+                                      </button>
+                                      {ref.githubUrl && (
+                                        <a
+                                          className="code-chip-ext"
+                                          href={ref.githubUrl}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          title={`在 GitHub 打开 ${label}`}
+                                        >
+                                          <IconExternalLink size={10} />
+                                        </a>
+                                      )}
+                                    </span>
+                                  );
+                                }
+
                                 if (ref.githubUrl && ref.verified !== false) {
                                   return (
                                     <a
@@ -1543,6 +1744,58 @@ export const App: React.FC = () => {
                               })}
                             </div>
                           )}
+
+                          {activeSnippetRef?.snippet && (
+                            <div className="code-snippet-box">
+                              <div className="code-snippet-head">
+                                <span>
+                                  {activeSnippetRef.path}:{activeSnippetRef.snippet.targetLine}
+                                </span>
+                                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                                  {activeSnippetRef.githubUrl && (
+                                    <a
+                                      href={activeSnippetRef.githubUrl}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                    >
+                                      GitHub 查看
+                                    </a>
+                                  )}
+                                  <button
+                                    type="button"
+                                    style={{
+                                      border: "none",
+                                      background: "transparent",
+                                      color: "var(--fg-muted)",
+                                      cursor: "pointer",
+                                      fontSize: 10.5,
+                                      padding: 0,
+                                    }}
+                                    onClick={() =>
+                                      setOpenSnippets((prev) => ({ ...prev, [snippetKey]: null }))
+                                    }
+                                  >
+                                    收起
+                                  </button>
+                                </div>
+                              </div>
+                              <div className="code-snippet-lines">
+                                {activeSnippetRef.snippet.lines.map((srcLine, lIdx) => {
+                                  const ln = activeSnippetRef.snippet!.startLine + lIdx;
+                                  const isTarget = ln === activeSnippetRef.snippet!.targetLine;
+                                  return (
+                                    <div
+                                      key={ln}
+                                      className={`code-snippet-line ${isTarget ? "is-target" : ""}`}
+                                    >
+                                      <span className="code-snippet-ln">{ln}</span>
+                                      <span className="code-snippet-src">{srcLine || " "}</span>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -1551,10 +1804,16 @@ export const App: React.FC = () => {
                       <div key={rem.id} className="step-card is-removed">
                         <div className="step-head">
                           <span className="step-num">-</span>
-                          <div className="step-body step-removed-text">{rem.text}</div>
+                          <div className="step-body step-removed-text">
+                            <InlineMarkdown text={rem.text} />
+                          </div>
                           <span className="badge badge-removed">已移除</span>
                         </div>
-                        {rem.reason && <div className="step-reason">原因：{rem.reason}</div>}
+                        {rem.reason && (
+                          <div className="step-reason">
+                            原因：<InlineMarkdown text={rem.reason} />
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -1572,6 +1831,17 @@ export const App: React.FC = () => {
                       <>
                         <div className="section-header">
                           <span className="section-title">待澄清信息（{openQs.length}）</span>
+                          {openQs.length > 0 && (
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              title="生成礼貌的 GitHub 澄清回复评论并复制到剪贴板"
+                              onClick={() => void handleCopyExport("clarify")}
+                            >
+                              <IconComment size={11} />{" "}
+                              {copiedMode === "clarify" ? "已复制回复" : "复制澄清回复"}
+                            </button>
+                          )}
                         </div>
 
                         {openQs.length === 0 ? (
@@ -1583,7 +1853,9 @@ export const App: React.FC = () => {
                             {openQs.map((q) => (
                               <div key={q.id} className="question-card">
                                 <div className="question-top">
-                                  <span className="question-text">{q.question}</span>
+                                  <span className="question-text">
+                                    <InlineMarkdown text={q.question} />
+                                  </span>
                                   <button
                                     type="button"
                                     className="btn btn-xs"
@@ -1593,7 +1865,9 @@ export const App: React.FC = () => {
                                   </button>
                                 </div>
                                 {q.whyItMatters && (
-                                  <div className="question-why">影响：{q.whyItMatters}</div>
+                                  <div className="question-why">
+                                    影响：<InlineMarkdown text={q.whyItMatters} />
+                                  </div>
                                 )}
                               </div>
                             ))}
@@ -1618,10 +1892,14 @@ export const App: React.FC = () => {
                               <div className="question-list" style={{ marginTop: 4 }}>
                                 {resolvedQs.map((q) => (
                                   <div key={q.id} className="resolved-card">
-                                    <div className="resolved-q">{q.question}</div>
+                                    <div className="resolved-q">
+                                      <InlineMarkdown text={q.question} />
+                                    </div>
                                     <div style={{ marginTop: 3, color: "var(--success-fg)" }}>
                                       <IconCheck size={11} />{" "}
-                                      {q.resolvedBy ?? "已由补充背景澄清"}
+                                      <InlineMarkdown
+                                        text={q.resolvedBy ?? "已由补充背景澄清"}
+                                      />
                                     </div>
                                   </div>
                                 ))}
@@ -1675,15 +1953,26 @@ export const App: React.FC = () => {
                 </button>
               </div>
               <div className="composer-tools">
-                <span>Cmd/Ctrl + Enter 提交</span>
-                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <div className="handoff-bar">
                   <button
                     type="button"
                     className="btn btn-xs"
-                    onClick={() => void handleCopyMarkdown()}
+                    title="复制含已验证代码行号与范围边界的修复指令，可直接交给 Claude Code / Codex / Devin / Cursor 执行"
+                    onClick={() => void handleCopyExport("agent")}
                   >
-                    <IconCopy size={11} /> {copiedFlag ? "已复制" : "复制 Markdown"}
+                    <IconSparkle size={11} />{" "}
+                    {copiedMode === "agent" ? "已复制指令" : "复制给 Agent"}
                   </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => void handleCopyExport("markdown")}
+                  >
+                    <IconCopy size={11} />{" "}
+                    {copiedMode === "markdown" ? "已复制" : "复制 Markdown"}
+                  </button>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                   <div className="menu-wrap">
                     <button
                       type="button"

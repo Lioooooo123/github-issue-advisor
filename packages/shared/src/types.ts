@@ -42,11 +42,19 @@ export const RepoContextSchema = z.object({
 });
 export type RepoContext = z.infer<typeof RepoContextSchema>;
 
+export const CodeSnippetSchema = z.object({
+  startLine: z.number().int().positive(),
+  targetLine: z.number().int().positive(),
+  lines: z.array(z.string()).max(15),
+});
+export type CodeSnippet = z.infer<typeof CodeSnippetSchema>;
+
 export const CodeRefSchema = z.object({
   path: z.string().min(1),
   line: z.number().int().positive().nullable().optional(),
   verified: z.boolean().optional(),
   githubUrl: z.string().optional(),
+  snippet: CodeSnippetSchema.optional(),
 });
 export type CodeRef = z.infer<typeof CodeRefSchema>;
 
@@ -111,12 +119,20 @@ export const IssueSessionSchema = z.object({
   issueSnapshot: IssueSnapshotSchema,
   acpSessionId: z.string().nullable().default(null),
   versions: z.array(IssueVersionSchema).default([]),
+  completedStepIds: z.array(z.string()).optional(),
 });
 export type IssueSession = z.infer<typeof IssueSessionSchema>;
+
+export const PresearchMatchLineSchema = z.object({
+  line: z.number().int().positive(),
+  text: z.string(),
+});
+export type PresearchMatchLine = z.infer<typeof PresearchMatchLineSchema>;
 
 export const PresearchCandidateSchema = z.object({
   path: z.string(),
   matchedTerms: z.array(z.string()).default([]),
+  sampleLines: z.array(PresearchMatchLineSchema).default([]),
 });
 export type PresearchCandidate = z.infer<typeof PresearchCandidateSchema>;
 
@@ -138,11 +154,35 @@ export const AgentPresetInfoSchema = z.object({
 });
 export type AgentPresetInfo = z.infer<typeof AgentPresetInfoSchema>;
 
+export const AgentSessionOptionChoiceSchema = z.object({
+  value: z.string(),
+  name: z.string(),
+  description: z.string().optional(),
+});
+export type AgentSessionOptionChoice = z.infer<typeof AgentSessionOptionChoiceSchema>;
+
+export const AgentSessionOptionSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  category: z.string().optional(),
+  currentValue: z.string(),
+  options: z.array(AgentSessionOptionChoiceSchema),
+});
+export type AgentSessionOption = z.infer<typeof AgentSessionOptionSchema>;
+
+export const AgentProbeResponseSchema = z.object({
+  agentId: z.string(),
+  options: z.array(AgentSessionOptionSchema),
+  readOnlyModes: z.array(z.string()),
+});
+export type AgentProbeResponse = z.infer<typeof AgentProbeResponseSchema>;
+
 export const BridgeHealthSchema = z.object({
   ok: z.boolean(),
   version: z.string(),
   selectedAgentId: z.string(),
   agents: z.array(AgentPresetInfoSchema),
+  agentSessionOptions: z.record(z.record(z.string())).default({}),
   scanRoots: z.array(z.string()),
   repoOverrides: z.record(z.string()),
   configPath: z.string(),
@@ -174,7 +214,6 @@ export const AnalyzeRequestSchema = z.object({
   previousResult: AnalysisResultSchema.nullable().default(null),
   selectedLocalPath: z.string().optional(),
   repoModePreference: z.enum(["auto", "issue_only"]).default("auto"),
-  allowUnverifiedReadOnly: z.boolean().default(false),
   agentId: z.string().optional(),
 });
 export type AnalyzeRequest = z.infer<typeof AnalyzeRequestSchema>;

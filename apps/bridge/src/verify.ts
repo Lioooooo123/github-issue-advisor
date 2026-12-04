@@ -3,6 +3,7 @@ import path from "node:path";
 import type {
   AnalysisResult,
   CodeRef,
+  CodeSnippet,
   ReferencedFile,
   RepoContext,
 } from "@issue-advisor/shared";
@@ -51,49 +52,82 @@ function buildGitHubBlobUrl(
   return line && line > 0 ? `${base}#L${line}` : base;
 }
 
-async function checkFileAndLine(
+const SNIPPET_CONTEXT_RADIUS = 3;
+const MAX_SNIPPET_LINE_CHARS = 200;
+
+async function readSnapshotFileLines(
   snapshotRealRoot: string,
   relPath: string,
-  line: number | null | undefined,
-  lineCountCache: Map<string, number | null>,
-): Promise<boolean> {
+  fileLinesCache: Map<string, string[] | null>,
+): Promise<string[] | null> {
   if (!relPath || hasParentTraversalSegment(relPath) || path.isAbsolute(relPath)) {
-    return false;
+    return null;
   }
 
-  let lineCount = lineCountCache.get(relPath);
-  if (lineCount === undefined) {
+  let lines = fileLinesCache.get(relPath);
+  if (lines === undefined) {
     try {
       const candidate = path.resolve(snapshotRealRoot, relPath);
       const real = await fs.realpath(candidate);
       if (real !== snapshotRealRoot && !real.startsWith(`${snapshotRealRoot}${path.sep}`)) {
-        lineCountCache.set(relPath, null);
-        return false;
+        fileLinesCache.set(relPath, null);
+        return null;
       }
       const stat = await fs.stat(real);
       if (!stat.isFile()) {
-        lineCountCache.set(relPath, null);
-        return false;
+        fileLinesCache.set(relPath, null);
+        return null;
       }
       const content = await fs.readFile(real, "utf8");
-      lineCount = content.length === 0 ? 0 : content.split(/\r?\n/).length;
-      lineCountCache.set(relPath, lineCount);
+      lines = content.split(/\r?\n/);
+      if (lines.at(-1) === "") lines.pop();
+      fileLinesCache.set(relPath, lines);
     } catch {
-      lineCountCache.set(relPath, null);
-      return false;
+      fileLinesCache.set(relPath, null);
+      return null;
     }
   }
 
-  if (lineCount === null) return false;
-  if (line !== undefined && line !== null) {
-    return Number.isInteger(line) && line >= 1 && line <= Math.max(1, lineCount);
+  return lines;
+}
+
+function buildCodeSnippet(lines: string[], targetLine: number): CodeSnippet | undefined {
+  if (lines.length === 0 || !Number.isInteger(targetLine) || targetLine < 1 || targetLine > lines.length) {
+    return undefined;
   }
-  return true;
+  const startLine = Math.max(1, targetLine - SNIPPET_CONTEXT_RADIUS);
+  const endLine = Math.min(lines.length, targetLine + SNIPPET_CONTEXT_RADIUS);
+  const slice = lines.slice(startLine - 1, endLine).map((l) =>
+    l.length > MAX_SNIPPET_LINE_CHARS ? `${l.slice(0, MAX_SNIPPET_LINE_CHARS)}…` : l,
+  );
+  return {
+    startLine,
+    targetLine,
+    lines: slice,
+  };
+}
+
+async function checkFileAndLine(
+  snapshotRealRoot: string,
+  relPath: string,
+  line: number | null | undefined,
+  fileLinesCache: Map<string, string[] | null>,
+): Promise<{ verified: boolean; snippet?: CodeSnippet }> {
+  const lines = await readSnapshotFileLines(snapshotRealRoot, relPath, fileLinesCache);
+  if (lines === null) return { verified: false };
+  if (line !== undefined && line !== null) {
+    const valid = Number.isInteger(line) && line >= 1 && line <= lines.length;
+    return {
+      verified: valid,
+      snippet: valid ? buildCodeSnippet(lines, line) : undefined,
+    };
+  }
+  return { verified: true };
 }
 
 /**
  * Verifies every code reference against the isolated git snapshot and attaches
- * clickable GitHub blob #L<line> links for verified entries (when backed by a verified remote SHA).
+ * clickable GitHub blob #L<line> links and compact verified source snippets.
  */
 export async function verifyAndEnrichResult(
   result: AnalysisResult,
@@ -105,7 +139,7 @@ export async function verifyAndEnrichResult(
       ...result,
       steps: result.steps.map((step) => ({
         ...step,
-        codeRefs: step.codeRefs.map((ref) => ({ ...ref, verified: false })),
+        codeRefs: step.codeRefs.map((ref) => ({ ...ref, verified: false, snippet: undefined })),
       })),
       referencedFiles: result.referencedFiles.map((f) => ({ ...f, verified: false })),
     };
@@ -113,11 +147,16 @@ export async function verifyAndEnrichResult(
 
   const snapshotOriginalRoot = path.resolve(repoContext.snapshotPath);
   const snapshotRealRoot = await fs.realpath(snapshotOriginalRoot).catch(() => snapshotOriginalRoot);
-  const lineCountCache = new Map<string, number | null>();
+  const fileLinesCache = new Map<string, string[] | null>();
 
   const verifyCodeRef = async (ref: CodeRef): Promise<CodeRef> => {
     const relPath = normalizeRelPath(ref.path, snapshotOriginalRoot, snapshotRealRoot);
-    const verified = await checkFileAndLine(snapshotRealRoot, relPath, ref.line, lineCountCache);
+    const { verified, snippet } = await checkFileAndLine(
+      snapshotRealRoot,
+      relPath,
+      ref.line,
+      fileLinesCache,
+    );
     return {
       path: relPath,
       line: ref.line ?? null,
@@ -132,6 +171,7 @@ export async function verifyAndEnrichResult(
             ref.line,
           )
         : undefined,
+      snippet: verified ? snippet : undefined,
     };
   };
 
@@ -146,7 +186,7 @@ export async function verifyAndEnrichResult(
   const refFileMap = new Map<string, ReferencedFile>();
   for (const rawObserved of observedToolFiles) {
     const relPath = normalizeRelPath(rawObserved, snapshotOriginalRoot, snapshotRealRoot);
-    const verified = await checkFileAndLine(snapshotRealRoot, relPath, null, lineCountCache);
+    const { verified } = await checkFileAndLine(snapshotRealRoot, relPath, null, fileLinesCache);
     if (!verified) continue;
     if (!refFileMap.has(relPath)) {
       refFileMap.set(relPath, {
@@ -167,7 +207,7 @@ export async function verifyAndEnrichResult(
 
   for (const claimed of result.referencedFiles ?? []) {
     const relPath = normalizeRelPath(claimed.path, snapshotOriginalRoot, snapshotRealRoot);
-    const verified = await checkFileAndLine(snapshotRealRoot, relPath, null, lineCountCache);
+    const { verified } = await checkFileAndLine(snapshotRealRoot, relPath, null, fileLinesCache);
     const existing = refFileMap.get(relPath);
     if (existing) {
       if (claimed.note?.trim()) {

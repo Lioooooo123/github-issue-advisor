@@ -6,6 +6,7 @@ import {
   REPO_SLUG_REGEX,
   buildAnalysisPrompt,
   normalizeAndVerifyDiff,
+  type AgentProbeResponse,
   type AnalysisResult,
   type AnalyzeErrorCode,
   type AnalyzeSseEvent,
@@ -51,10 +52,17 @@ const RepoResolveRequestSchema = z.object({
   repo: z.string().regex(REPO_SLUG_REGEX),
 });
 
-// HTTP config updates ONLY allow selecting an existing preset/custom agentId.
-// Executable command/args and scanRoots can NEVER be mutated over HTTP.
+// HTTP config updates ONLY allow selecting an existing preset/custom agentId
+// and non-mode ACP session options (e.g. model, speed, thought_level).
+// Executable command/args, scanRoots, and read-only `mode` can NEVER be mutated over HTTP.
 const ConfigUpdateSchema = z.object({
   selectedAgentId: z.string().min(1),
+  agentSessionOptions: z.record(z.string()).optional(),
+});
+
+const AgentProbeRequestSchema = z.object({
+  agentId: z.string().min(1).optional(),
+  forceRefresh: z.boolean().optional(),
 });
 
 interface RunRecord {
@@ -177,6 +185,8 @@ export async function startBridgeServer(
   const runsById = new Map<string, RunRecord>();
   const latestRunByIssue = new Map<string, RunRecord>();
   const activeClones = new Map<string, AbortController>();
+  const probeCache = new Map<string, { data: AgentProbeResponse; cachedAt: number }>();
+  const PROBE_CACHE_TTL_MS = 5 * 60 * 1000;
 
   const pruneExpiredRuns = () => {
     const now = Date.now();
@@ -291,12 +301,50 @@ export async function startBridgeServer(
           version: BRIDGE_VERSION,
           selectedAgentId: config.selectedAgentId,
           agents,
+          agentSessionOptions: config.agentSessionOptions ?? {},
           scanRoots: config.scanRoots,
           repoOverrides: config.repoOverrides,
           configPath: getConfigPath(),
           ghAvailable,
         };
         sendJson(res, 200, payload, auth.corsOrigin);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/agent/probe") {
+        const body = await readJsonBody(req);
+        const parsed = AgentProbeRequestSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(res, 400, { code: "bad_request", message: "Invalid probe request" }, auth.corsOrigin);
+          return;
+        }
+        if (!options.config) {
+          config = await loadOrCreateConfig();
+        }
+        const targetAgentId = parsed.data.agentId ?? config.selectedAgentId;
+        const spec = getAllAgentSpecs(config).find((s) => s.id === targetAgentId);
+        if (!spec) {
+          sendJson(
+            res,
+            400,
+            { code: "unknown_agent", message: `Unknown agentId: ${targetAgentId}` },
+            auth.corsOrigin,
+          );
+          return;
+        }
+        const cached = probeCache.get(spec.id);
+        if (cached && !parsed.data.forceRefresh && Date.now() - cached.cachedAt < PROBE_CACHE_TTL_MS) {
+          sendJson(res, 200, cached.data, auth.corsOrigin);
+          return;
+        }
+        try {
+          const probed = await acpPool.probeAgentOptions(spec);
+          probeCache.set(spec.id, { data: probed, cachedAt: Date.now() });
+          sendJson(res, 200, probed, auth.corsOrigin);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          sendJson(res, 502, { code: "probe_failed", message: msg }, auth.corsOrigin);
+        }
         return;
       }
 
@@ -307,7 +355,7 @@ export async function startBridgeServer(
           sendJson(
             res,
             400,
-            { code: "bad_request", message: "Only selectedAgentId may be updated via HTTP" },
+            { code: "bad_request", message: "Only selectedAgentId and non-mode agentSessionOptions may be updated via HTTP" },
             auth.corsOrigin,
           );
           return;
@@ -322,11 +370,48 @@ export async function startBridgeServer(
           );
           return;
         }
-        config = { ...config, selectedAgentId: parsed.data.selectedAgentId };
+        let nextAgentSessionOptions = { ...(config.agentSessionOptions ?? {}) };
+        if (parsed.data.agentSessionOptions !== undefined) {
+          const forbiddenKey = Object.keys(parsed.data.agentSessionOptions).find(
+            (k) => k.toLowerCase() === "mode",
+          );
+          if (forbiddenKey) {
+            sendJson(
+              res,
+              400,
+              { code: "forbidden_option", message: "Read-only mode cannot be modified via HTTP" },
+              auth.corsOrigin,
+            );
+            return;
+          }
+          const cleanOpts: Record<string, string> = {};
+          for (const [k, v] of Object.entries(parsed.data.agentSessionOptions)) {
+            if (v.trim()) cleanOpts[k] = v.trim();
+          }
+          if (Object.keys(cleanOpts).length > 0) {
+            nextAgentSessionOptions[parsed.data.selectedAgentId] = cleanOpts;
+          } else {
+            delete nextAgentSessionOptions[parsed.data.selectedAgentId];
+          }
+        }
+        config = {
+          ...config,
+          selectedAgentId: parsed.data.selectedAgentId,
+          agentSessionOptions: nextAgentSessionOptions,
+        };
         if (!options.config) {
           await saveConfig(config);
         }
-        sendJson(res, 200, { ok: true, selectedAgentId: config.selectedAgentId }, auth.corsOrigin);
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            selectedAgentId: config.selectedAgentId,
+            agentSessionOptions: config.agentSessionOptions ?? {},
+          },
+          auth.corsOrigin,
+        );
         return;
       }
 
@@ -670,8 +755,15 @@ export async function startBridgeServer(
               snapshotPath: repoContext.snapshotPath!,
               promptText,
               timeoutMs,
-              allowUnverifiedReadOnly: reqData.allowUnverifiedReadOnly,
+              sessionOptions: config.agentSessionOptions?.[spec.id],
               signal,
+              checkSnapshotAfterPrompt: async () => {
+                if (repoContext.mode === "issue_only" || !repoContext.snapshotPath) return null;
+                const check = await verifySnapshotClean(repoContext.snapshotPath);
+                if (check.clean) return null;
+                await discardSnapshot(repoContext.snapshotPath);
+                return `隔离快照检测到未预期改动（${check.dirtyFiles.slice(0, 3).join("，")}），已丢弃该快照，请勿直接信任本次输出。`;
+              },
               callbacks: {
                 onSessionReady: (mode) => {
                   const modeHint = mode ? `（只读模式：${mode}）` : "";
@@ -715,16 +807,6 @@ export async function startBridgeServer(
             });
 
             const warnings: string[] = [...acpOut.securityWarnings];
-            if (repoContext.mode !== "issue_only" && repoContext.snapshotPath) {
-              const cleanCheck = await verifySnapshotClean(repoContext.snapshotPath);
-              if (!cleanCheck.clean) {
-                warnings.push(
-                  `警告：隔离快照检测到未预期改动（${cleanCheck.dirtyFiles.slice(0, 3).join(", ")}），已销毁该快照，请勿直接信任本次输出。`,
-                );
-                await discardSnapshot(repoContext.snapshotPath).catch(() => {});
-              }
-            }
-
             const diffNormalized = normalizeAndVerifyDiff(
               reqData.previousResult,
               acpOut.result,

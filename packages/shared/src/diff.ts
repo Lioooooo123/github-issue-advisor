@@ -316,3 +316,95 @@ export function formatAnalysisAsMarkdown(
 
   return lines.join("\n");
 }
+
+/**
+ * Generates an actionable, scope-bounded implementation brief ready to paste into a
+ * local Coding Agent (Claude Code / Codex / Devin / Cursor / T3 Code).
+ */
+export function formatCodingAgentPrompt(
+  issue: IssueSnapshot,
+  result: AnalysisResult,
+  repoContext: RepoContext,
+  supplements: string[],
+): string {
+  const lines: string[] = [];
+  lines.push(`请协助修复 GitHub Issue \`${issue.key}\`：${issue.title}`);
+  lines.push(`Issue 链接：${issue.url}`);
+  if (repoContext.mode !== "issue_only" && repoContext.commitShort) {
+    lines.push(
+      `参考基线：\`${repoContext.branch ?? "HEAD"}@${repoContext.commitShort}\``,
+    );
+  }
+  lines.push("");
+  if (result.untrustedWarning) {
+    lines.push(result.untrustedWarning, "");
+  }
+  lines.push("## 分析摘要与待验证的判断");
+  lines.push(result.summary);
+
+  if (supplements.length > 0) {
+    lines.push("");
+    lines.push("## 开发者确认的约束与范围");
+    supplements.forEach((s, idx) => {
+      lines.push(`${idx + 1}. ${s}`);
+    });
+  }
+
+  lines.push("");
+  lines.push("## 建议改动步骤");
+  result.steps.forEach((step, idx) => {
+    const refs = step.codeRefs
+      .filter((r) => r.verified === true)
+      .map((r) => (r.line ? `\`${r.path}:${r.line}\`` : `\`${r.path}\``))
+      .join(", ");
+    lines.push(`${idx + 1}. ${step.text}${refs ? `（参考：${refs}）` : ""}`);
+  });
+
+  if (result.removedSteps.length > 0) {
+    lines.push("");
+    lines.push("## 明确不做（超出本次范围）");
+    for (const rem of result.removedSteps) {
+      lines.push(`- 不做：${rem.text}${rem.reason ? `（${rem.reason}）` : ""}`);
+    }
+  }
+
+  const openQs = result.openQuestions.filter((q) => q.status === "open");
+  if (openQs.length > 0) {
+    lines.push("");
+    lines.push("## 仍待确认项（动手前如遇歧义请先确认）");
+    for (const q of openQs) {
+      lines.push(`- ${q.question}`);
+    }
+  }
+
+  lines.push("");
+  lines.push("请先写复现/回归测试，再做最小改动并跑通相关单测与类型检查。");
+  return lines.join("\n");
+}
+
+/**
+ * Generates a concise, polite GitHub Issue comment asking only the remaining
+ * unresolved clarification questions.
+ */
+export function formatClarificationComment(
+  issue: IssueSnapshot,
+  result: AnalysisResult,
+): string {
+  const openQs = result.openQuestions.filter((q) => q.status === "open");
+  if (openQs.length === 0) {
+    return `感谢反馈 #${issue.number}！当前信息已较充分，我们会按现有上下文继续推进排查与修复。`;
+  }
+
+  const lines: string[] = [];
+  lines.push(`感谢反馈 #${issue.number}！为了给出更精准的修复方案，有 ${openQs.length} 个细节想先确认一下：`);
+  lines.push("");
+  openQs.forEach((q, idx) => {
+    lines.push(`${idx + 1}. **${q.question}**`);
+    if (q.whyItMatters) {
+      lines.push(`   - 背景：${q.whyItMatters}`);
+    }
+  });
+  lines.push("");
+  lines.push("方便补充一下上述信息吗？确认后我们可以立即推进修复。");
+  return lines.join("\n");
+}

@@ -1,8 +1,9 @@
-import React, { useState } from "react";
-import type { BridgeHealth } from "@issue-advisor/shared";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import type { AgentProbeResponse, BridgeHealth } from "@issue-advisor/shared";
 import {
   BridgeHttpError,
   fetchBridgeHealth,
+  probeAgentOptions,
   updateSelectedAgent,
 } from "../../utils/bridge-api.js";
 import type { ExtensionSettings } from "../../utils/storage.js";
@@ -24,10 +25,74 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [bridgeUrl, setBridgeUrl] = useState(settings.bridgeUrl);
   const [token, setToken] = useState(settings.token);
   const [selectedAgentId, setSelectedAgentId] = useState(health?.selectedAgentId ?? "");
-  const [allowUnverified, setAllowUnverified] = useState(settings.allowUnverifiedReadOnly);
   const [testing, setTesting] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [liveHealth, setLiveHealth] = useState<BridgeHealth | null>(health);
+
+  const [probing, setProbing] = useState(false);
+  const [probeError, setProbeError] = useState<string | null>(null);
+  const [probeData, setProbeData] = useState<AgentProbeResponse | null>(null);
+  const [draftSessionOptions, setDraftSessionOptions] = useState<Record<string, string>>(
+    health?.agentSessionOptions?.[health.selectedAgentId] ?? {},
+  );
+
+  const effectiveAgentId = selectedAgentId || liveHealth?.selectedAgentId || "";
+
+  const probeSequence = useRef(0);
+  const paired = bridgeUrl.trim().replace(/\/+$/, "") === settings.bridgeUrl && token.trim() === settings.token;
+
+  const loadAgentOptions = useCallback(
+    async (
+      url: string,
+      tok: string,
+      agentId: string,
+      savedOverrides: Record<string, string>,
+      forceRefresh = false,
+    ) => {
+      if (!agentId || !tok) return;
+      const sequence = ++probeSequence.current;
+      setProbeData(null);
+      setProbing(true);
+      setProbeError(null);
+      try {
+        const res = await probeAgentOptions(url, tok, agentId, forceRefresh);
+        if (sequence !== probeSequence.current) return;
+        setProbeData(res);
+        setDraftSessionOptions(savedOverrides);
+      } catch (err) {
+        if (sequence !== probeSequence.current) return;
+        setProbeData(null);
+        setProbeError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (sequence === probeSequence.current) setProbing(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    ++probeSequence.current;
+    setProbeData(null);
+    setProbeError(null);
+    setProbing(false);
+    if (!paired || !liveHealth || !effectiveAgentId) return;
+    const agent = liveHealth.agents.find((a) => a.id === effectiveAgentId);
+    if (!agent?.available) {
+      setProbeData(null);
+      setProbeError(null);
+      return;
+    }
+    const saved = liveHealth.agentSessionOptions?.[effectiveAgentId] ?? {};
+    setDraftSessionOptions(saved);
+    void loadAgentOptions(
+      settings.bridgeUrl,
+      settings.token,
+      effectiveAgentId,
+      saved,
+      false,
+    );
+    return () => { ++probeSequence.current; };
+  }, [paired, settings.bridgeUrl, settings.token, effectiveAgentId, liveHealth, loadAgentOptions]);
 
   const handleTestAndSave = async () => {
     setTesting(true);
@@ -47,9 +112,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       const nextHealth = await fetchBridgeHealth(cleanedUrl, cleanedToken);
       let finalAgentId = selectedAgentId || nextHealth.selectedAgentId;
-      if (finalAgentId && finalAgentId !== nextHealth.selectedAgentId) {
-        await updateSelectedAgent(cleanedUrl, cleanedToken, finalAgentId);
+      const cleanSessionOpts: Record<string, string> = {};
+      if (probeData && probeData.agentId === finalAgentId) {
+        for (const [k, v] of Object.entries(draftSessionOptions)) {
+          if (k.toLowerCase() !== "mode" && v.trim()) {
+            cleanSessionOpts[k] = v.trim();
+          }
+        }
+      }
+
+      const shouldUpdateConfig =
+        finalAgentId !== nextHealth.selectedAgentId ||
+        (probeData && probeData.agentId === finalAgentId);
+
+      if (shouldUpdateConfig && finalAgentId) {
+        await updateSelectedAgent(
+          cleanedUrl,
+          cleanedToken,
+          finalAgentId,
+          probeData && probeData.agentId === finalAgentId ? cleanSessionOpts : undefined,
+        );
         nextHealth.selectedAgentId = finalAgentId;
+        if (probeData && probeData.agentId === finalAgentId) {
+          nextHealth.agentSessionOptions = {
+            ...(nextHealth.agentSessionOptions ?? {}),
+            [finalAgentId]: cleanSessionOpts,
+          };
+        }
       } else {
         finalAgentId = nextHealth.selectedAgentId;
         setSelectedAgentId(finalAgentId);
@@ -60,19 +149,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         ...settings,
         bridgeUrl: cleanedUrl,
         token: cleanedToken,
-        allowUnverifiedReadOnly: allowUnverified,
       };
       onSaved(nextSettings, nextHealth);
+      const optSummary = Object.entries(cleanSessionOpts)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(", ");
       setStatusMsg({
         kind: "ok",
-        text: `连接成功（Bridge v${nextHealth.version} · Agent: ${finalAgentId}）`,
+        text: `连接成功（Bridge v${nextHealth.version} · Agent: ${finalAgentId}${optSummary ? ` · ${optSummary}` : ""}）`,
       });
     } catch (err) {
       const nextSettings: ExtensionSettings = {
         ...settings,
         bridgeUrl: cleanedUrl,
         token: cleanedToken,
-        allowUnverifiedReadOnly: allowUnverified,
       };
       onSaved(nextSettings, null);
       if (err instanceof BridgeHttpError && err.status === 401) {
@@ -90,9 +180,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const activeAgent = liveHealth?.agents.find(
-    (a) => a.id === (selectedAgentId || liveHealth.selectedAgentId),
-  );
+  const activeAgent = liveHealth?.agents.find((a) => a.id === effectiveAgentId);
 
   return (
     <div className="main-scroll">
@@ -132,8 +220,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <label htmlFor="agent-select">3. ACP Agent 预设</label>
           <select
             id="agent-select"
-            value={selectedAgentId || liveHealth?.selectedAgentId || ""}
-            onChange={(e) => setSelectedAgentId(e.target.value)}
+            value={effectiveAgentId}
+            onChange={(e) => {
+              const nextId = e.target.value;
+              setSelectedAgentId(nextId);
+              setProbeData(null);
+            }}
             disabled={!liveHealth}
           >
             {!liveHealth ? (
@@ -141,7 +233,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             ) : (
               liveHealth.agents.map((a) => (
                 <option key={a.id} value={a.id} disabled={!a.available}>
-                  {a.label} {a.available ? (a.readOnlyVerified ? "· 只读已验证" : "· 未验证") : "· 未安装"}
+                  {a.label}{" "}
+                  {a.available ? (a.readOnlyVerified ? "· 只读已验证" : "· 未验证") : "· 未安装"}
                 </option>
               ))
             )}
@@ -154,14 +247,78 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )}
         </div>
 
-        <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-          <input
-            type="checkbox"
-            checked={allowUnverified}
-            onChange={(e) => setAllowUnverified(e.target.checked)}
-          />
-          允许在无法核对只读模式的 Agent 上继续运行（仍受快照隔离与事后验污保护）
-        </label>
+        {paired && liveHealth && activeAgent?.available && (
+          <div className="acp-options-box">
+            <div className="section-header" style={{ marginBottom: 4 }}>
+              <span className="section-title">
+                4. ACP 运行参数（模型 / 速度 / 思考深度）
+              </span>
+              <button
+                type="button"
+                className="btn btn-xs"
+                disabled={probing}
+                onClick={() =>
+                  void loadAgentOptions(
+                    settings.bridgeUrl,
+                    settings.token,
+                    effectiveAgentId,
+                    draftSessionOptions,
+                    true,
+                  )
+                }
+              >
+                <IconSync size={11} /> {probing ? "探测中..." : "刷新参数"}
+              </button>
+            </div>
+
+            {probing && !probeData && (
+              <span className="field-hint">正在向 {activeAgent.label} 探测可用模型与性能选项...</span>
+            )}
+
+            {probeError && (
+              <span className="field-hint" style={{ color: "var(--danger-fg)" }}>
+                探测参数失败：{probeError}
+              </span>
+            )}
+
+            {probeData && probeData.options.length === 0 && (
+              <span className="field-hint">该 Agent 未暴露可调整的会话参数，将使用默认配置。</span>
+            )}
+
+            {probeData && probeData.options.length > 0 && (
+              <div className="settings-form" style={{ gap: 8 }}>
+                {probeData.options.map((opt) => {
+                  const currentSelected = draftSessionOptions[opt.id] ?? opt.currentValue;
+                  return (
+                    <div key={opt.id} className="field">
+                      <label htmlFor={`acp-opt-${opt.id}`}>{opt.name}</label>
+                      <select
+                        id={`acp-opt-${opt.id}`}
+                        value={currentSelected}
+                        onChange={(e) =>
+                          setDraftSessionOptions((prev) => ({
+                            ...prev,
+                            [opt.id]: e.target.value,
+                          }))
+                        }
+                      >
+                        {opt.options.map((choice) => (
+                          <option key={choice.value} value={choice.value}>
+                            {choice.name}
+                            {choice.value === opt.currentValue ? "（默认）" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  );
+                })}
+                <span className="field-hint">
+                  可用的只读模式：{probeData.readOnlyModes.join(" / ") || "未提供，分析前请切换 Agent"}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
 
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <button

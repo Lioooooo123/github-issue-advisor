@@ -315,6 +315,14 @@ a:hover {
   background: var(--bg-subtle);
   opacity: 0.82;
 }
+.step-card.is-completed {
+  opacity: 0.68;
+  background: var(--bg-subtle);
+}
+.step-card.is-completed .step-body {
+  text-decoration: line-through;
+  color: var(--fg-muted);
+}
 
 .step-head {
   display: flex;
@@ -334,6 +342,20 @@ a:hover {
   font-weight: 600;
   margin-top: 1px;
   flex-shrink: 0;
+  border: 1px solid transparent;
+  padding: 0;
+}
+button.step-num {
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+button.step-num:hover {
+  border-color: var(--success-fg);
+  color: var(--success-fg);
+}
+button.step-num.checked {
+  background: var(--success-emphasis);
+  color: #ffffff;
 }
 .step-body {
   flex: 1;
@@ -720,4 +742,173 @@ a:hover {
   font-family: var(--font-mono);
   font-size: 11px;
   word-break: break-all;
+}
+
+/* Inline code rendered from safe markdown tokenizer */
+.inline-code {
+  padding: 1px 4px;
+  margin: 0 1px;
+  border-radius: 4px;
+  background: var(--bg-muted);
+  border: 1px solid var(--border-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--fg-default);
+  word-break: break-word;
+}
+
+/* Split code-ref chip (toggle inline code peek + jump to GitHub) */
+.code-chip-group {
+  display: inline-flex;
+  align-items: stretch;
+  max-width: 100%;
+  border-radius: 4px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+.code-chip-group.is-open {
+  border-color: var(--accent-fg);
+  background: var(--accent-subtle);
+}
+.code-chip-peek {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: none;
+  background: transparent;
+  color: var(--accent-fg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.code-chip-peek:hover {
+  background: var(--bg-muted);
+}
+.code-chip-ext {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
+  border-left: 1px solid var(--border-muted);
+  color: var(--fg-muted);
+  flex-shrink: 0;
+}
+.code-chip-ext:hover {
+  background: var(--bg-muted);
+  color: var(--accent-fg);
+  text-decoration: none;
+}
+
+/* Expandable verified code snippet viewer */
+.code-snippet-box {
+  margin-left: 25px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius);
+  background: var(--bg-subtle);
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+}
+.code-snippet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border-muted);
+  background: var(--bg-muted);
+  font-size: 10.5px;
+  color: var(--fg-muted);
+}
+.code-snippet-lines {
+  overflow-x: auto;
+  padding: 4px 0;
+}
+.code-snippet-line {
+  display: flex;
+  gap: 8px;
+  padding: 0 8px;
+  white-space: pre;
+}
+.code-snippet-line.is-target {
+  background: var(--accent-subtle);
+}
+.code-snippet-ln {
+  user-select: none;
+  min-width: 28px;
+  text-align: right;
+  color: var(--fg-subtle);
+  flex-shrink: 0;
+}
+.code-snippet-src {
+  color: var(--fg-default);
+}
+
+/* Live activity feed during analysis */
+.pulse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-fg);
+  flex-shrink: 0;
+  animation: pulse 1.2s ease-in-out infinite;
+}
+.activity-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.activity-file-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.presearch-hit {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-muted);
+}
+.presearch-hit-path {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-default);
+  word-break: break-all;
+}
+.presearch-hit-line {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ACP options box in Settings */
+.acp-options-box {
+  padding: 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-muted);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Handoff action strip */
+.handoff-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }

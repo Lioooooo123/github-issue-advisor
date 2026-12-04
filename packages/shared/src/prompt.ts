@@ -99,9 +99,12 @@ export function buildAnalysisPrompt(input: PromptBuildInput): string {
       preLines.push(`- 顶层目录/文件：${presearch.topLevelEntries.slice(0, 30).join(", ")}`);
     }
     if (presearch.candidates.length > 0) {
-      preLines.push("- 关键词初筛候选文件：");
-      for (const c of presearch.candidates.slice(0, 15)) {
+      preLines.push("- 关键词初筛候选文件与命中行（优先从以下位置切入，减少盲搜）：");
+      for (const c of presearch.candidates.slice(0, 12)) {
         preLines.push(`  - \`${c.path}\`（命中：${c.matchedTerms.join(", ")}）`);
+        for (const sample of (c.sampleLines ?? []).slice(0, 2)) {
+          preLines.push(`    - L${sample.line}: ${sample.text}`);
+        }
       }
     }
     if (presearch.readmeExcerpt) {

@@ -33,6 +33,7 @@ export interface CustomAgentConfig {
 export interface BridgeConfigFile {
   port: number;
   selectedAgentId: string;
+  agentSessionOptions?: Record<string, Record<string, string>>;
   scanRoots: string[];
   repoOverrides: Record<string, string>;
   customAgents: Record<string, CustomAgentConfig>;
@@ -227,9 +228,26 @@ export async function loadOrCreateConfig(): Promise<BridgeConfigFile> {
         }
       }
     }
+    const sanitizedSessionOptions: Record<string, Record<string, string>> = {};
+    if (parsed.agentSessionOptions && typeof parsed.agentSessionOptions === "object") {
+      for (const [agentKey, rawMap] of Object.entries(parsed.agentSessionOptions)) {
+        if (!rawMap || typeof rawMap !== "object") continue;
+        const cleanMap: Record<string, string> = {};
+        for (const [optKey, optVal] of Object.entries(rawMap)) {
+          if (optKey.toLowerCase() === "mode") continue;
+          if (typeof optVal === "string" && optVal.trim()) {
+            cleanMap[optKey] = optVal.trim();
+          }
+        }
+        if (Object.keys(cleanMap).length > 0) {
+          sanitizedSessionOptions[agentKey] = cleanMap;
+        }
+      }
+    }
     return {
       port: portEnv && Number.isFinite(portEnv) ? portEnv : (parsed.port ?? DEFAULT_BRIDGE_PORT),
       selectedAgentId: parsed.selectedAgentId ?? "opencode",
+      agentSessionOptions: sanitizedSessionOptions,
       scanRoots: rawScanRoots.map((p) => expandHomePath(p)),
       repoOverrides: expandedOverrides,
       customAgents:
@@ -256,6 +274,7 @@ export async function loadOrCreateConfig(): Promise<BridgeConfigFile> {
     const config: BridgeConfigFile = {
       port: portEnv && Number.isFinite(portEnv) ? portEnv : DEFAULT_BRIDGE_PORT,
       selectedAgentId: defaultAgent,
+      agentSessionOptions: {},
       scanRoots: await detectExistingDefaultRoots(),
       repoOverrides: {},
       customAgents: {},
