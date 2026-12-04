@@ -7,7 +7,7 @@ import {
   updateSelectedAgent,
 } from "../../utils/bridge-api.js";
 import type { ExtensionSettings } from "../../utils/storage.js";
-import { IconArrowLeft, IconCheck, IconExternalLink, IconShieldCheck, IconSync } from "./icons.js";
+import { IconArrowLeft, IconCheck, IconExternalLink, IconShieldCheck, IconChevronRight, IconRepo, IconGear, IconSync } from "./icons.js";
 
 const agentDownloads = [
   { id: "codex-cli", label: "Codex CLI", url: "https://developers.openai.com/codex/cli/" },
@@ -25,6 +25,10 @@ interface SettingsViewProps {
   onBack: () => void;
   onHealthRead: (actual: BridgeHealth) => void;
   onSaved: (nextSettings: ExtensionSettings, nextHealth: BridgeHealth) => void | Promise<void>;
+}
+
+function displayName(label: string) {
+  return label.replace(/\s*(?:\(ACP\)|（CLI 直连）)$/u, "");
 }
 
 function sameOptions(left: Record<string, string>, right: Record<string, string>) {
@@ -46,6 +50,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [connectionOpen, setConnectionOpen] = useState(!health);
   const [checkingInstalls, setCheckingInstalls] = useState(false);
   const [installFeedback, setInstallFeedback] = useState("");
+  const [connectionFailed, setConnectionFailed] = useState(false);
   const [testing, setTesting] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ kind: "ok" | "err"; text: string; field?: "url" | "token" } | null>(null);
   const [liveHealth, setLiveHealth] = useState<BridgeHealth | null>(health);
@@ -91,6 +96,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const activeAgent = liveHealth?.agents.find((agent) => agent.id === effectiveAgentId);
 
+  const currentAgent = liveHealth?.agents.find(agent => agent.id === liveHealth.selectedAgentId);
+  const availableAgents = liveHealth?.agents.filter(agent => agent.available) ?? [];
+  const downloadsRef = useRef<HTMLDetailsElement>(null);
+  const urlRef = useRef<HTMLInputElement>(null);
+  const tokenRef = useRef<HTMLInputElement>(null);
+  const reviewRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (statusMsg?.field) (statusMsg.field === "url" ? urlRef : tokenRef).current?.focus();
+  }, [statusMsg]);
+  useEffect(() => {
+    if (reviewing) reviewRef.current?.focus();
+  }, [reviewing]);
+
   const directCli = activeAgent?.transport === "cli";
 
   useEffect(() => {
@@ -119,11 +137,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const cannotApply = agentChanged && (!activeAgent?.available || probing ||
     probeData?.agentId !== effectiveAgentId || (!directCli && !probeData?.readOnlyModes.length) || !!missingChoice);
 
+  const upToDate = !!liveHealth && !connectionFailed && paired && !agentChanged && !connectionOpen && statusMsg?.kind !== "err";
+
   const checkInstalls = async () => {
     setCheckingInstalls(true);
     setInstallFeedback("");
     try {
       const actual = await fetchBridgeHealth(settings.bridgeUrl, settings.token);
+      setConnectionFailed(false);
       setLiveHealth(previous => previous && ({ ...previous, agents: actual.agents }));
       const count = actual.agents.filter(agent => agent.available).length;
       setInstallFeedback(count ? `检测到 ${count} 个可用 Agent，可在上方选择。` : "尚未检测到 Agent。请确认安装命令在 Bridge 的 PATH 中可用。");
@@ -136,6 +157,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleTestAndSave = async () => {
     if (testing || checkingInstalls || cannotApply) return;
+    if (upToDate) return;
     if (agentChanged && !reviewing) {
       setReviewing(true);
       setStatusMsg(null);
@@ -167,6 +189,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     let phase: "connect" | "update" | "verify" | "local" = "connect";
     try {
       let nextHealth = await fetchBridgeHealth(cleanedUrl, cleanedToken);
+      setConnectionFailed(false);
       if (agentChanged) {
         if (!nextHealth.agents.some(agent => agent.id === effectiveAgentId && agent.available)) {
           setStatusMsg({ kind: "err", text: "所选 Agent 已不可用。请选择其他 Agent 或检查本机安装。" });
@@ -186,6 +209,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
       phase = "local";
       await onSaved({ ...settings, bridgeUrl: cleanedUrl, token: cleanedToken }, nextHealth);
+      setConnectionOpen(false);
       setSelectedAgentId(nextHealth.selectedAgentId);
       setLiveHealth(nextHealth);
       setDraftSessionOptions(nextHealth.agentSessionOptions?.[nextHealth.selectedAgentId] ?? {});
@@ -193,6 +217,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         ? `已核对并保存。下次分析使用 ${activeAgent?.label ?? effectiveAgentId}。`
         : `连接成功 · ${nextHealth.selectedAgentId}` });
     } catch (err) {
+      if (phase === "connect" || phase === "verify" || (err instanceof BridgeHttpError && [401, 403].includes(err.status))) {
+        setConnectionFailed(true);
+      }
       if (err instanceof BridgeHttpError && err.status === 401) {
         setConnectionOpen(true);
         setStatusMsg({ kind: "err", field: "token", text: "Token 验证失败。请从 ~/.issue-advisor/token 重新复制后再试。" });
@@ -215,219 +242,275 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  return (
-    <div className="main-scroll">
-      <div className="section-header">
-        <button className="btn btn-xs" type="button" disabled={testing} onClick={onBack}>
-          <IconArrowLeft size={12} /> 返回分析
-        </button>
-        <span className="section-title">分析设置</span>
-      </div>
-
-      <form className="card settings-form"
-        onChange={() => { setStatusMsg(null); setReviewing(false); }}
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (!testing) void handleTestAndSave();
-        }}
-      >
+  const connectionSection = (
+    <details className="settings-disclosure" open={connectionOpen} onToggle={event => setConnectionOpen(event.currentTarget.open)}>
+      <summary><IconGear />Bridge 连接<span className="disclosure-meta">{statusMsg?.field ? "待修正" : connectionFailed ? "连接失败" : paired && liveHealth ? "已连接" : "待验证"}</span><IconChevronRight /></summary>
+      <div className="settings-form">
         <div className="field">
-          <label htmlFor="agent-select">默认分析 Agent</label>
-          <select
-            id="agent-select"
-            aria-describedby={paired && activeAgent ? "agent-help" : undefined}
-            value={effectiveAgentId}
-            onChange={(e) => {
-              const nextId = e.target.value;
-              setSelectedAgentId(nextId);
-              setDraftSessionOptions(liveHealth?.agentSessionOptions?.[nextId] ?? {});
-            }}
-            disabled={!liveHealth || !paired || testing}
-          >
-            {!liveHealth || !paired ? (
-              <option value="">请先测试连接获取本机 Agent 列表</option>
-            ) : (
-              (["cli", "acp"] as const).map(transport => {
-                const agents = liveHealth.agents.filter(a => (a.transport ?? "acp") === transport);
-                return agents.length > 0 && (
-                  <optgroup key={transport} label={transport === "cli" ? "CLI 直连" : "ACP 协议"}>
-                    {agents.map(a => (
-                      <option key={a.id} value={a.id} disabled={!a.available}>
-                        {a.label} {a.available ? (a.transport === "cli" ? "" : a.readOnlyVerified ? "· 只读已验证" : "· 未验证") : "· 未安装"}
-                      </option>
-                    ))}
-                  </optgroup>
-                );
-              })
-            )}
-          </select>
-          {paired && activeAgent && (
-            <span id="agent-help" className="field-hint" style={{ display: "flex", alignItems: "center", gap: 4 }}>
-              <IconShieldCheck size={12} />
-              {activeAgent.readOnlyNote}
+          <label htmlFor="bridge-url">Bridge 地址</label>
+          <input
+            id="bridge-url" ref={urlRef}
+            aria-invalid={statusMsg?.field === "url" || undefined}
+            aria-describedby={statusMsg?.field === "url" ? "bridge-url-error" : "bridge-url-hint"}
+            readOnly={testing}
+            type="text"
+            value={bridgeUrl}
+            onChange={(e) => setBridgeUrl(e.target.value)}
+            placeholder="http://127.0.0.1:4319"
+          />
+          {statusMsg?.field === "url" ? (
+            <span id="bridge-url-error" className="field-hint" role="alert" style={{ color: "var(--danger-fg)" }}>
+              {statusMsg.text}
             </span>
+          ) : (
+            <span id="bridge-url-hint" className="field-hint">仅允许连接本机 127.0.0.1</span>
           )}
         </div>
 
-        <details className="settings-connection">
-          <summary>下载 ACP / CLI</summary>
-          <div className="settings-form">
-            <span className="field-hint">打开官方安装页，按本机系统安装 CLI 或适配器。</span>
-            {agentDownloads.map(({ id, label, url }) => {
-              const agent = paired && liveHealth?.agents.find(item => (item.presetId ?? item.id) === id);
-              return (
-                <div className="section-header" key={id} style={{ marginBottom: 0 }}>
-                  <a href={url} target="_blank" rel="noopener noreferrer">
-                    {label} <IconExternalLink size={11} />
-                  </a>
-                  <span className="field-hint">{agent ? (agent.available ? "已安装" : "未检测到") : "待检测"}</span>
-                </div>
-              );
-            })}
-            {paired && liveHealth && (
-              <div>
-                <button type="button" className="btn btn-xs" disabled={checkingInstalls || testing}
-                  onClick={() => void checkInstalls()}>
-                  <IconSync size={11} /> {checkingInstalls ? "正在检测…" : "安装后重新检测"}
-                </button>
-                <div role="status" className="field-hint">{installFeedback}</div>
-              </div>
-            )}
-          </div>
-        </details>
+        <div className="field">
+          <label htmlFor="bridge-token">配对 Token</label>
+          <input
+            id="bridge-token" ref={tokenRef}
+            aria-invalid={statusMsg?.field === "token" || undefined}
+            aria-describedby={statusMsg?.field === "token" ? "bridge-token-error" : "bridge-token-hint"}
+            readOnly={testing}
+            type="password"
+            value={token}
+            onChange={(e) => setToken(e.target.value)}
+            placeholder="粘贴本机配对 Token"
+          />
+          {statusMsg?.field === "token" ? (
+            <span id="bridge-token-error" className="field-hint" role="alert" style={{ color: "var(--danger-fg)" }}>
+              {statusMsg.text}
+            </span>
+          ) : (
+            <span id="bridge-token-hint" className="field-hint">自动配对不可用时，可从 ~/.issue-advisor/token 复制。</span>
+          )}
+        </div>
+      </div>
+    </details>
+  );
 
-        {paired && liveHealth && activeAgent?.available && (
-          <div className="acp-options-box">
-            <div className="section-header" style={{ marginBottom: 4 }}>
-              <span className="section-title">
-                {directCli ? "CLI 运行环境" : "模型与运行参数"}
-              </span>
-              <button
-                type="button"
-                className="btn btn-xs"
-                disabled={probing || testing}
-                onClick={() => {
-                  setReviewing(false);
-                  void loadAgentOptions(
-                    settings.bridgeUrl,
-                    settings.token,
-                    effectiveAgentId,
-                    true,
-                  );
-                }}
-              >
-                <IconSync size={11} /> {probing ? "读取中…" : probeError ? "重试探测" : directCli ? "重新检测" : "刷新参数"}
-              </button>
-            </div>
+  return (
+    <div className="settings-page">
+      <main className="main-scroll settings-scroll">
+        <header className="settings-heading">
+          <h1>分析设置</h1>
+          <button className="btn settings-back" type="button" disabled={testing} onClick={onBack}>
+            <IconArrowLeft /> 返回分析
+          </button>
+        </header>
+        <form id="advisor-settings" className="settings-stack"
+          onChange={() => { setStatusMsg(null); setReviewing(false); }}
+          onSubmit={event => { event.preventDefault(); void handleTestAndSave(); }}
+        >
+          {!liveHealth && connectionSection}
+          {liveHealth && paired && (
+            <section className="agent-panel">
+              <fieldset className="agent-picker" disabled={testing}>
+                <legend>默认分析 Agent</legend>
+                {availableAgents.length > 0 ? (
+                  <div className="agent-grid">
+                    {availableAgents.map(agent => (
+                      <label className="agent-tile" key={agent.id}>
+                        <input type="radio" name="analysis-agent" value={agent.id}
+                          checked={effectiveAgentId === agent.id}
+                          onChange={() => {
+                            setSelectedAgentId(agent.id);
+                            setDraftSessionOptions(liveHealth.agentSessionOptions?.[agent.id] ?? {});
+                          }}
+                        />
+                        <span className="agent-name">{displayName(agent.label)}</span>
+                        <span className="agent-transport">{agent.transport === "cli" ? "CLI 直连" : "ACP 协议"}
+                          {agent.id === currentAgent?.id && <span className="agent-active"> · 当前默认</span>}
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="agent-empty">
+                    <p>本机尚未检测到可用 Agent。</p>
+                    <button type="button" className="btn" onClick={() => {
+                      if (!downloadsRef.current) return;
+                      downloadsRef.current.open = true;
+                      downloadsRef.current.querySelector("summary")?.focus();
+                    }}>查看安装选项</button>
+                  </div>
+                )}
+              </fieldset>
+              {availableAgents.length > 0 && !activeAgent?.available && (
+                <p className="settings-error">当前默认 Agent 不可用，请选择已安装的工具。</p>
+              )}
+              {activeAgent?.available && (
+                <p className="agent-note"><IconShieldCheck />{activeAgent.readOnlyNote}</p>
+              )}
+              {activeAgent?.available && (
+                <div className="acp-options-box">
+                  <div className="section-header" style={{ marginBottom: 4 }}>
+                    <span className="section-title">
+                      {directCli ? "CLI 运行环境" : "模型与运行参数"}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      disabled={probing || testing}
+                      onClick={() => {
+                        setReviewing(false);
+                        void loadAgentOptions(
+                          settings.bridgeUrl,
+                          settings.token,
+                          effectiveAgentId,
+                          true,
+                        );
+                      }}
+                    >
+                      <IconSync size={11} /> {probing ? "读取中…" : probeError ? "重试探测" : directCli ? "重新检测" : "刷新参数"}
+                    </button>
+                  </div>
 
-            {probing && !probeData && (
-              <span className="field-hint">{directCli ? "正在检测本机 CLI 运行参数…" : `正在向 ${activeAgent.label} 探测可用模型与性能选项…`}</span>
-            )}
+                  {probing && !probeData && (
+                    <span className="field-hint">{directCli ? "正在检测本机 CLI 运行参数…" : `正在向 ${activeAgent.label} 探测可用模型与性能选项…`}</span>
+                  )}
 
-            {probeError && (
-              <span className="settings-error" role="alert">
-                无法读取 {activeAgent.label} 的运行参数。请重试探测或选择其他 Agent。<br />{probeError}
-              </span>
-            )}
+                  {probeError && (
+                    <span className="settings-error" role="alert">
+                      无法读取 {activeAgent.label} 的运行参数。请重试探测或选择其他 Agent。<br />{probeError}
+                    </span>
+                  )}
 
-            {probeData && !directCli && probeData.readOnlyModes.length === 0 && (
-              <span className="settings-error" role="alert">该 Agent 未提供只读模式，无法用于分析。请选择其他 Agent。</span>
-            )}
-            {missingChoice && (
-              <span id="acp-option-error" className="settings-error" role="alert">{missingChoice.name} 的原选项已不可用，请重新选择。</span>
-            )}
-            {probeData && probeData.options.length === 0 && (
-              <span className="field-hint">{directCli ? "已检测到所需 CLI 参数。" : "该 Agent 未暴露可调整的会话参数，将使用默认配置。"}</span>
-            )}
+                  {probeData && !directCli && probeData.readOnlyModes.length === 0 && (
+                    <span className="settings-error" role="alert">该 Agent 未提供只读模式，无法用于分析。请选择其他 Agent。</span>
+                  )}
+                  {missingChoice && (
+                    <span id="acp-option-error" className="settings-error" role="alert">{missingChoice.name} 的原选项已不可用，请重新选择。</span>
+                  )}
+                  {probeData && probeData.options.length === 0 && (
+                    <span className="field-hint">{directCli ? "已检测到所需 CLI 参数。" : "该 Agent 未暴露可调整的会话参数，将使用默认配置。"}</span>
+                  )}
 
-            {probeData && probeData.options.length > 0 && (
-              <div className="settings-form" style={{ gap: 8 }}>
-                {probeData.options.map((opt) => {
-                  const currentSelected = draftSessionOptions[opt.id] ?? opt.currentValue;
-                  return (
-                    <div key={opt.id} className="field">
-                      <label htmlFor={`acp-opt-${opt.id}`}>{opt.name}</label>
-                      <select
-                        id={`acp-opt-${opt.id}`}
-                        disabled={testing}
-                        aria-invalid={missingChoice?.id === opt.id || undefined}
-                        aria-describedby={missingChoice?.id === opt.id ? "acp-option-error" : undefined}
-                        value={currentSelected}
-                        onChange={(e) =>
-                          setDraftSessionOptions((prev) => ({
-                            ...prev,
-                            [opt.id]: e.target.value,
-                          }))
-                        }
-                      >
-                        {missingChoice?.id === opt.id && <option value={currentSelected} disabled>原选项已不可用</option>}
-                        {opt.options.map((choice) => (
-                          <option key={choice.value} value={choice.value}>
-                            {choice.name}
-                            {choice.value === opt.currentValue ? "（默认）" : ""}
-                          </option>
-                        ))}
-                      </select>
+                  {probeData && probeData.options.length > 0 && (
+                    <div className="settings-form" style={{ gap: 8 }}>
+                      {probeData.options.map((opt) => {
+                        const currentSelected = draftSessionOptions[opt.id] ?? opt.currentValue;
+                        return (
+                          <div key={opt.id} className="field">
+                            <label htmlFor={`acp-opt-${opt.id}`}>{opt.name}</label>
+                            <select
+                              id={`acp-opt-${opt.id}`}
+                              disabled={testing}
+                              aria-invalid={missingChoice?.id === opt.id || undefined}
+                              aria-describedby={missingChoice?.id === opt.id ? "acp-option-error" : undefined}
+                              value={currentSelected}
+                              onChange={(e) =>
+                                setDraftSessionOptions((prev) => ({
+                                  ...prev,
+                                  [opt.id]: e.target.value,
+                                }))
+                              }
+                            >
+                              {missingChoice?.id === opt.id && <option value={currentSelected} disabled>原选项已不可用</option>}
+                              {opt.options.map((choice) => (
+                                <option key={choice.value} value={choice.value}>
+                                  {choice.name}
+                                  {choice.value === opt.currentValue ? "（默认）" : ""}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        );
+                      })}
+                      <span className="field-hint">
+                        可用的只读模式：{probeData.readOnlyModes.join(" / ") || "未提供，分析前请切换 Agent"}
+                      </span>
                     </div>
-                  );
-                })}
-                <span className="field-hint">
-                  可用的只读模式：{probeData.readOnlyModes.join(" / ") || "未提供，分析前请切换 Agent"}
-                </span>
+                  )}
+                </div>
+              )}
+
+
+            </section>
+          )}
+          <details className="settings-disclosure" ref={downloadsRef}>
+            <summary><IconExternalLink />安装更多 Agent<span className="disclosure-meta">ACP / CLI</span><IconChevronRight /></summary>
+            <div className="settings-form">
+              <span className="field-hint">打开官方安装页，按本机系统安装 CLI 或适配器。</span>
+              {agentDownloads.map(({ id, label, url }) => {
+                const agent = paired && liveHealth?.agents.find(item => (item.presetId ?? item.id) === id);
+                return (
+                  <div className="download-row" key={id}>
+                    <a href={url} target="_blank" rel="noopener noreferrer">
+                      {label} <IconExternalLink size={11} />
+                    </a>
+                    <span className={agent && agent.available ? "install-state installed" : "install-state"}>{agent ? (agent.available ? "已安装" : "未检测到") : "待检测"}</span>
+                  </div>
+                );
+              })}
+              {paired && liveHealth && (
+                <div>
+                  <button type="button" className="btn btn-xs" disabled={checkingInstalls || testing}
+                    onClick={() => void checkInstalls()}>
+                    <IconSync size={11} /> {checkingInstalls ? "正在检测…" : "安装后重新检测"}
+                  </button>
+                  <div role="status" className="field-hint">{installFeedback}</div>
+                </div>
+              )}
+            </div>
+          </details>
+
+          {liveHealth && connectionSection}
+          {liveHealth && (
+            <details className="settings-disclosure">
+              <summary><IconRepo />本地仓库与 GitHub CLI<IconChevronRight /></summary>
+              <div className="settings-form">
+                <div className="field-hint">
+                  为防止浏览器侧修改本机命令与路径，请在本地编辑配置文件：
+                </div>
+                <div className="code-box">{liveHealth.configPath}</div>
+
+                <div className="field">
+                  <label>GitHub CLI (gh) 状态</label>
+                  <span className="field-hint">
+                    {liveHealth.ghAvailable
+                      ? "已登录（优先使用 gh 拉取完整 Issue 正文、评论及私有仓库）"
+                      : "未检测到登录状态（将回退 GitHub REST API / 页面 DOM 提取）"}
+                  </span>
+                </div>
+
+                <div className="field">
+                  <label>扫描根目录 (scanRoots)</label>
+                  {liveHealth.scanRoots.length === 0 ? (
+                    <span className="field-hint">
+                      未配置扫描目录（默认会自动探测 ~/dev、~/repos、~/workspace、~/Projects 等常见目录，也可手动在 config.json 中添加，支持 ~ 路径）
+                    </span>
+                  ) : (
+                    <div className="code-box">{liveHealth.scanRoots.join("\n")}</div>
+                  )}
+                </div>
+
+                <div className="field">
+                  <label>手动仓库映射 (repoOverrides)</label>
+                  {Object.keys(liveHealth.repoOverrides).length === 0 ? (
+                    <span className="field-hint">暂无手动映射</span>
+                  ) : (
+                    <div className="code-box">
+                      {Object.entries(liveHealth.repoOverrides)
+                        .map(([k, v]) => `${k} -> ${v}`)
+                        .join("\n")}
+                    </div>
+                  )}
+                </div>
               </div>
-            )}
-          </div>
+            </details>
+          )}
+        </form>
+      </main>
+      {(!upToDate || statusMsg) && <footer className="settings-footer">
+        {statusMsg && !statusMsg.field && (
+          <div className={statusMsg.kind === "ok" ? "save-feedback success" : "save-feedback settings-error"}
+            role={statusMsg.kind === "ok" ? "status" : "alert"}>{statusMsg.text}</div>
         )}
-
-        <details className="settings-connection" open={connectionOpen} onToggle={event => setConnectionOpen(event.currentTarget.open)}>
-          <summary>Bridge 连接设置</summary>
-          <div className="settings-form">
-            <div className="field">
-              <label htmlFor="bridge-url">Bridge 地址</label>
-              <input
-                id="bridge-url"
-                aria-invalid={statusMsg?.field === "url" || undefined}
-                aria-describedby={statusMsg?.field === "url" ? "bridge-url-error" : "bridge-url-hint"}
-                readOnly={testing}
-                type="text"
-                value={bridgeUrl}
-                onChange={(e) => setBridgeUrl(e.target.value)}
-                placeholder="http://127.0.0.1:4319"
-              />
-              {statusMsg?.field === "url" ? (
-                <span id="bridge-url-error" className="field-hint" role="alert" style={{ color: "var(--danger-fg)" }}>
-                  {statusMsg.text}
-                </span>
-              ) : (
-                <span id="bridge-url-hint" className="field-hint">仅允许连接本机 127.0.0.1</span>
-              )}
-            </div>
-
-            <div className="field">
-              <label htmlFor="bridge-token">配对 Token</label>
-              <input
-                id="bridge-token"
-                aria-invalid={statusMsg?.field === "token" || undefined}
-                aria-describedby={statusMsg?.field === "token" ? "bridge-token-error" : "bridge-token-hint"}
-                readOnly={testing}
-                type="password"
-                value={token}
-                onChange={(e) => setToken(e.target.value)}
-                placeholder="粘贴终端打印或 ~/.issue-advisor/token 中的 Token"
-              />
-              {statusMsg?.field === "token" ? (
-                <span id="bridge-token-error" className="field-hint" role="alert" style={{ color: "var(--danger-fg)" }}>
-                  {statusMsg.text}
-                </span>
-              ) : (
-                <span id="bridge-token-hint" className="field-hint">首次启动 Bridge 会在终端打印并保存到 ~/.issue-advisor/token</span>
-              )}
-            </div>
-          </div>
-        </details>
-
         {reviewing && agentChanged && (
-          <section className="settings-review" aria-label="待确认的设置" aria-live="polite">
+          <section ref={reviewRef} tabIndex={-1} className="settings-review" aria-label="待确认的设置" aria-live="polite">
             <strong>确认下次分析使用的配置</strong>
             <div>默认 Agent：{effectiveAgentId !== liveHealth?.selectedAgentId && (
               <>{liveHealth?.agents.find(agent => agent.id === liveHealth.selectedAgentId)?.label ?? liveHealth?.selectedAgentId} → </>
@@ -440,79 +523,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             })}
           </section>
         )}
-
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <button
-            className="btn btn-primary"
-            type="submit"
-            disabled={testing || checkingInstalls || cannotApply}
-          >
-            <IconCheck size={12} /> {testing ? "正在核对…" : reviewing ? "确认应用" : agentChanged ? "核对变更" : "测试并保存"}
+        {!upToDate && <div className="settings-footer-row">
+          {!reviewing && (
+            <div className="settings-current"><span>{liveHealth ? "当前默认" : "连接状态"}</span>
+              <strong>{currentAgent ? displayName(currentAgent.label) : liveHealth?.selectedAgentId || "等待连接 Bridge"}</strong>
+            </div>
+          )}
+          <button className="btn btn-primary settings-submit" type="submit" form="advisor-settings"
+            disabled={testing || checkingInstalls || cannotApply}>
+            {reviewing ? <IconCheck /> : <IconChevronRight />}
+            {testing ? "正在核对…" : reviewing ? "确认应用" : agentChanged ? "核对变更" : "测试并保存"}
           </button>
-          {reviewing && !testing && <button type="button" className="btn" onClick={() => setReviewing(false)}>继续编辑</button>}
-        </div>
-
-        {statusMsg && !statusMsg.field && (
-          <div
-            role={statusMsg.kind === "ok" ? "status" : "alert"}
-            style={{
-              fontSize: 12,
-              color: statusMsg.kind === "ok" ? "var(--success-fg)" : "var(--danger-fg)",
-              display: "flex",
-              alignItems: "center",
-              gap: 5,
-            }}
-          >
-            {statusMsg.kind === "ok" && <IconCheck size={12} />}
-            <span>{statusMsg.text}</span>
-          </div>
-        )}
-      </form>
-
-      {liveHealth && (
-        <details className="card settings-connection">
-          <summary>本地仓库与 GitHub CLI</summary>
-          <div className="settings-form">
-            <div className="field-hint">
-              为防止浏览器侧修改本机命令与路径，请在本地编辑配置文件：
-            </div>
-            <div className="code-box">{liveHealth.configPath}</div>
-
-            <div className="field">
-              <label>GitHub CLI (gh) 状态</label>
-              <span className="field-hint">
-                {liveHealth.ghAvailable
-                  ? "已登录（优先使用 gh 拉取完整 Issue 正文、评论及私有仓库）"
-                  : "未检测到登录状态（将回退 GitHub REST API / 页面 DOM 提取）"}
-              </span>
-            </div>
-
-            <div className="field">
-              <label>扫描根目录 (scanRoots)</label>
-              {liveHealth.scanRoots.length === 0 ? (
-                <span className="field-hint">
-                  未配置扫描目录（默认会自动探测 ~/dev、~/repos、~/workspace、~/Projects 等常见目录，也可手动在 config.json 中添加，支持 ~ 路径）
-                </span>
-              ) : (
-                <div className="code-box">{liveHealth.scanRoots.join("\n")}</div>
-              )}
-            </div>
-
-            <div className="field">
-              <label>手动仓库映射 (repoOverrides)</label>
-              {Object.keys(liveHealth.repoOverrides).length === 0 ? (
-                <span className="field-hint">暂无手动映射</span>
-              ) : (
-                <div className="code-box">
-                  {Object.entries(liveHealth.repoOverrides)
-                    .map(([k, v]) => `${k} -> ${v}`)
-                    .join("\n")}
-                </div>
-              )}
-            </div>
-          </div>
-        </details>
-      )}
+          {reviewing && <button type="button" className="btn" disabled={testing} onClick={() => setReviewing(false)}>继续编辑</button>}
+        </div>}
+      </footer>}
     </div>
   );
 };

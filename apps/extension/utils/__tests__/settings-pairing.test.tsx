@@ -25,6 +25,7 @@ it("keeps a rejected pairing draft editable and saves only after successful veri
     expect(onSaved).not.toHaveBeenCalled();
     const input = host.querySelector<HTMLInputElement>("#bridge-token")!;
     expect(input.value).toBe("draft");
+    expect(document.activeElement).toBe(input);
     expect(input.getAttribute("aria-invalid")).toBe("true");
     await act(async () => submit.click());
     expect(onSaved).toHaveBeenCalledTimes(1);
@@ -66,15 +67,17 @@ it.each(["acp", "cli"] as const)("requires confirmation and handles mismatching 
     await act(async () => root.render(<SettingsView health={health} settings={{
       bridgeUrl: "http://127.0.0.1:4319", token: "test", preferredLocalPaths: {},
     }} onHealthRead={onHealthRead} onBack={() => {}} onSaved={onSaved} />));
-    const agent = host.querySelector<HTMLSelectElement>("#agent-select")!;
-    await act(async () => {
-      agent.value = "b";
-      agent.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    const agent = host.querySelector<HTMLInputElement>('input[type="radio"][value="b"]')!;
+    expect(host.querySelector<HTMLInputElement>('input[value="a"]')?.checked).toBe(true);
+    await act(async () => agent.click());
+    expect(agent.checked).toBe(true);
+    expect(writes).not.toHaveBeenCalled();
     const submit = host.querySelector<HTMLButtonElement>("button[type=submit]")!;
     await act(async () => submit.click());
     expect(writes).not.toHaveBeenCalled();
     expect(host.textContent).toContain("确认应用");
+    expect(document.activeElement).toBe(host.querySelector(".settings-review"));
+    expect(host.querySelector(".settings-review")?.nextElementSibling?.querySelector("button")).toBe(submit);
     await act(async () => submit.click());
     expect(writes).toHaveBeenCalledTimes(1);
     expect(onSaved).not.toHaveBeenCalled();
@@ -88,6 +91,60 @@ it.each(["acp", "cli"] as const)("requires confirmation and handles mismatching 
     expect(onHealthRead.mock.calls.map(([state]) => state.selectedAgentId)).toEqual(["c", "b"]);
     expect(writes).toHaveBeenCalledTimes(2);
     expect(onSaved).toHaveBeenCalledTimes(2);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("opens installation help when no agents are available and shows newly detected choices", async () => {
+  const missing = { id: "codex-cli", label: "Codex（CLI 直连）", transport: "cli" as const, available: false,
+    readOnlyVerified: true, readOnlyNote: "", commandPreview: "codex exec" };
+  const health = { ok: true, version: "1", selectedAgentId: missing.id, agents: [missing],
+    agentSessionOptions: {}, scanRoots: [], repoOverrides: {}, configPath: "", ghAvailable: true };
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("fetch", async (url: string) => Response.json(url.endsWith("/probe")
+    ? { agentId: missing.id, options: [], readOnlyModes: [] }
+    : { ...health, agents: [{ ...missing, available: true }] }));
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<SettingsView settings={{
+      bridgeUrl: "http://127.0.0.1:4319", token: "test", preferredLocalPaths: {},
+    }} health={health} onHealthRead={() => {}} onBack={() => {}} onSaved={() => {}} />));
+    const button = (label: string) => Array.from(host.querySelectorAll("button")).find(node => node.textContent?.includes(label))!;
+    expect(host.querySelector('input[type="radio"]')).toBeNull();
+    await act(async () => button("查看安装选项").click());
+    expect(document.activeElement?.parentElement?.matches("details[open]")).toBe(true);
+    await act(async () => button("安装后重新检测").click());
+    expect(host.querySelector<HTMLInputElement>('input[value="codex-cli"]')?.checked).toBe(true);
+    expect(host.textContent).toContain("已检测到所需 CLI 参数");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("reports a failed connection retest with the previously verified credentials", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<SettingsView
+      settings={{ bridgeUrl: "http://127.0.0.1:4319", token: "test", preferredLocalPaths: {} }}
+      health={{ ok:true, version:"1", selectedAgentId:"a", agents:[], configPath:"", ghAvailable:true,
+        agentSessionOptions:{}, scanRoots:[], repoOverrides:{} }}
+      onHealthRead={() => {}} onBack={() => {}} onSaved={() => {}} />));
+    const details = host.querySelector("#bridge-url")!.closest("details")!;
+    await act(async () => { details.open = true; details.dispatchEvent(new Event("toggle")); });
+    await act(async () => host.querySelector<HTMLButtonElement>("button[type=submit]")!.click());
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("无法连接");
+    expect(details.querySelector("summary")?.textContent).toContain("连接失败");
   } finally {
     await act(async () => root.unmount());
     host.remove();
