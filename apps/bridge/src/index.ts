@@ -1,8 +1,12 @@
-import { getConfigPath, getTokenPath } from "./config.js";
+import { registerNativePairing } from "./native-pairing.js";
+import { getAdvisorHomeDir, getConfigPath, getTokenPath } from "./config.js";
 import { startBridgeServer } from "./server.js";
 
 async function main() {
   const handle = await startBridgeServer();
+  await registerNativePairing(getAdvisorHomeDir(), handle.port).catch((err) => {
+    console.warn("Automatic pairing unavailable; manual pairing is available in settings.", err.message);
+  });
   console.log("");
   console.log("=======================================================");
   console.log("  GitHub Issue Advisor — Local ACP Bridge");

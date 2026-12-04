@@ -23,12 +23,11 @@ import {
   cancelAnalysis,
   cancelRepoClone,
   cloneRepoStream,
-  fetchBridgeHealth,
   fetchIssueFromBridge,
   fetchLatestRun,
-  pingBridge,
   resolveRepo,
 } from "../../utils/bridge-api.js";
+import { connectBridge } from "../../utils/auto-connect.js";
 import { extractIssueFromTabDom } from "../../utils/dom-extractor.js";
 import { InlineMarkdown } from "../../utils/inline-markdown.js";
 import {
@@ -236,33 +235,13 @@ export const App: React.FC = () => {
     };
   }, [historyMenuOpen, moreMenuOpen, versionMenuOpen]);
 
-  const checkBridge = useCallback(async (cfg: ExtensionSettings): Promise<BridgeHealth | null> => {
+  const checkBridge = useCallback(async (cfg: ExtensionSettings) => {
     setConnState("checking");
-    const alive = await pingBridge(cfg.bridgeUrl);
-    if (!alive) {
-      setConnState("unreachable");
-      setHealth(null);
-      return null;
-    }
-    if (!cfg.token) {
-      setConnState("unpaired");
-      setHealth(null);
-      return null;
-    }
-    try {
-      const h = await fetchBridgeHealth(cfg.bridgeUrl, cfg.token);
-      setHealth(h);
-      setConnState("connected");
-      return h;
-    } catch (err) {
-      if (err instanceof BridgeHttpError && err.status === 401) {
-        setConnState("unpaired");
-      } else {
-        setConnState("unreachable");
-      }
-      setHealth(null);
-      return null;
-    }
+    const connection = await connectBridge(cfg);
+    setConnState(connection.state);
+    setSettings(connection.settings);
+    setHealth(connection.health);
+    return connection;
   }, []);
 
   // Query active tab directly in currentWindow (avoids lastFocusedWindow DevTools focus pitfall)
@@ -670,11 +649,9 @@ export const App: React.FC = () => {
   useEffect(() => {
     let mounted = true;
     void (async () => {
-      const cfg = await loadSettings();
+      const saved = await loadSettings();
       if (!mounted) return;
-      setSettings(cfg);
-
-      const h = await checkBridge(cfg);
+      const { settings: cfg, health: h } = await checkBridge(saved);
       if (!mounted) return;
 
       const tab = await queryActiveTab();
@@ -1236,7 +1213,7 @@ export const App: React.FC = () => {
                   <IconAlert size={14} /> 尚未完成配对
                 </div>
                 <p className="state-desc">
-                  本地 Bridge 已运行，但需要填入配对 Token（运行 <code>cat ~/.issue-advisor/token</code> 获取）以防止其他网页或扩展调用你的本机 Agent。
+                  本地 Bridge 已运行。自动连接未完成，可在设置中使用 <code>~/.issue-advisor/token</code> 手动配对。
                 </p>
                 <div className="state-actions">
                   <button

@@ -67,7 +67,9 @@ pnpm dev:bridge
 1. 打开 `chrome://extensions/`，开启右上角 **开发者模式**。
 2. 点击 **加载已解压的扩展程序**，选择 `apps/extension/.output/chrome-mv3`。
 3. 打开任意 GitHub Issue 页面（`https://github.com/<owner>/<repo>/issues/<number>`），点击页面内的 **「生成处理建议」** 按钮（或点击工具栏插件图标）。
-4. 点击面板右上角设置图标，粘贴 `~/.issue-advisor/token` 中的配对 Token，点击 **「测试并保存」** 即可开始使用。
+4. macOS 和 Linux 上的 Chrome / Chromium 会自动连接到本机 Bridge。首次使用更新后版本时，重新启动 Bridge 并重新加载扩展，使浏览器获得原生通信权限。
+
+其他浏览器或自动连接不可用时，点击面板右上角设置图标，粘贴 `~/.issue-advisor/token` 中的配对 Token，点击 **「测试并保存」** 即可开始使用。
 
 ## 配置文件 (`~/.issue-advisor/config.json`)
 
