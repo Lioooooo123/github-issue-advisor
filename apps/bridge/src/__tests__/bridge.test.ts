@@ -11,6 +11,7 @@ import { decideReadOnlyPermission } from "../acp-client.js";
 import {
   detectExistingDefaultRoots,
   expandHomePath,
+  getAllAgentSpecs,
   loadOrCreateConfig,
   type BridgeConfigFile,
 } from "../config.js";
@@ -442,40 +443,71 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   });
 
-  it("analyzes through a direct CLI without opening an ACP session", async () => {
+  it("preserves the command selected by older custom codex-cli configurations", async () => {
+    const config = await loadOrCreateConfig();
+    config.customAgents["codex-cli"] = { label: "My agent", command: "my-acp" };
+    config.selectedAgentId = "codex-cli";
+    const specs = getAllAgentSpecs(config);
+    expect(new Set(specs.map(spec => spec.id)).size).toBe(specs.length);
+    expect(specs.find(spec => spec.id === config.selectedAgentId)).toMatchObject({command:"my-acp", transport:"acp"});
+    expect(specs.find(spec => spec.command === "codex")).toMatchObject({transport:"cli"});
+  });
+
+  it.each(["claude", "codex"])("analyzes through native %s without opening an ACP session", async command => {
+    const agentId = command + "-cli";
     const oldPath = process.env.PATH;
     const bin = path.join(tmpRoot, "bin");
     await fs.mkdir(bin);
     const log = path.join(tmpRoot, "invocation.json");
-    await fs.writeFile(path.join(bin, "claude"), [
+    await fs.writeFile(path.join(bin, command), [
       "#!/usr/bin/env node",
       "const fs = require('node:fs');",
       "const args = process.argv.slice(2);",
+      "if (args.includes('--help')) {",
+      `  if (${JSON.stringify(command)} === 'codex' && args[0] !== 'exec') process.exit(2);`,
+      "  console.log('--safe-mode --strict-mcp-config --tools --disallowedTools --disable-slash-commands --no-session-persistence --output-format --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config --config --disable --sandbox --color');process.exit(0);",
+      "}",
       "const prompt = fs.readFileSync(0, 'utf8');",
+      `if (${JSON.stringify(command)} === 'codex' && !prompt) { console.error(fs.existsSync(${JSON.stringify(log + ".incompatible")}) ? 'Error: Unknown feature flag' : 'No prompt provided via stdin.'); process.exit(1); }`,
       `fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify({args, prompt, cwd: process.cwd()}));`,
       "console.log(JSON.stringify({summary:'CLI result',steps:[{id:'s1',text:'check'}]}));",
     ].join("\n"), { mode: 0o700 });
     process.env.PATH = bin + path.delimiter + oldPath;
     try {
       handle = await startBridgeServer({ port: 0, token: "test", config: {
-        port: 0, selectedAgentId: "claude-cli", scanRoots: [], repoOverrides: {},
+        port: 0, selectedAgentId: agentId, scanRoots: [], repoOverrides: {},
         customAgents: {}, initialTimeoutMs: 5000, followUpTimeoutMs: 5000,
       }, transportFactory: () => { throw new Error("unexpected ACP connection"); } });
       const base = `http://127.0.0.1:${handle.port}`;
       const headers = { Authorization: "Bearer test", "Content-Type": "application/json" };
+      const probe = await fetch(base + "/api/agent/probe", {method: "POST", headers, body: JSON.stringify({agentId})});
+      expect(probe.status).toBe(200);
+      if (command === "codex") {
+        await fs.writeFile(log + ".incompatible", "");
+        const incompatible = await fetch(base + "/api/agent/probe", {method:"POST", headers,
+          body:JSON.stringify({agentId, forceRefresh:true})});
+        expect(incompatible.status).toBe(502);
+        await fs.unlink(log + ".incompatible");
+      }
       const issue = makeIssue(73);
       const response = await fetch(base + "/api/analyze", { method: "POST", headers,
         body: JSON.stringify({ issueSnapshot: issue, repoModePreference: "issue_only" }) });
       expect(response.status).toBe(200);
       expect(await parseSseEvents(response)).toContainEqual({ event: "result",
-        data: expect.objectContaining({ agentId: "claude-cli", acpSessionId: null,
+        data: expect.objectContaining({ agentId: agentId, acpSessionId: null,
           result: expect.objectContaining({summary: "CLI result"}) }) });
       const invocation = JSON.parse(await fs.readFile(log, "utf8"));
       expect(invocation.prompt).toContain(issue.title);
-      expect(invocation.args).toEqual(expect.arrayContaining(["--tools", "", "--strict-mcp-config", "--safe-mode"]));
+      if (command === "codex") {
+        expect(invocation.args[0]).toBe("exec");
+        expect(invocation.args.at(-1)).toBe("-");
+        expect(invocation.args).toEqual(expect.arrayContaining(["--ephemeral", "--ignore-user-config", "--ignore-rules", 'approval_policy="never"']));
+      } else {
+        expect(invocation.args).toEqual(expect.arrayContaining(["--tools", "", "--strict-mcp-config", "--safe-mode"]));
+      }
       expect(await fs.realpath(invocation.cwd)).toBe(await fs.realpath(path.join(process.env.ISSUE_ADVISOR_HOME!, "empty-cwd")));
       const unsupported = await fetch(base + "/api/config", { method: "PUT", headers,
-        body: JSON.stringify({selectedAgentId: "claude-cli", agentSessionOptions: {model:"x"}}) });
+        body: JSON.stringify({selectedAgentId: agentId, agentSessionOptions: {model:"x"}}) });
       expect(unsupported.status).toBe(400);
       const verify = vi.spyOn(verification, "verifyAndEnrichResult").mockImplementationOnce(async result => {
         await fetch(base + "/api/analyze/cancel", { method: "POST", headers, body: JSON.stringify({issueKey:issue.key}) });

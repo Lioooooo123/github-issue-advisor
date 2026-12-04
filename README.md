@@ -4,7 +4,7 @@
 
 ## 核心特性
 
-- **两种 Agent 接入方式**。ACP 支持 OpenCode、Devin、Gemini 和 Codex / Claude 适配器，也支持本地配置的自定义 ACP Agent。CLI 直连支持 [Claude Code](https://code.claude.com/docs/en/setup)。在终端通过 `claude auth login` 登录后，在设置中选择 **Claude Code（CLI 直连）** 并确认保存。Bridge 每轮独立运行 `claude -p`，用标准输入传递 Issue 和预检索片段，禁用内置工具及 MCP 工具。
+- **两种 Agent 接入方式**。ACP 支持 OpenCode、Devin、Gemini 和 Codex / Claude 适配器，也支持本地配置的自定义 ACP Agent。CLI 直连支持 [Codex CLI](https://developers.openai.com/codex/cli/) 和 [Claude Code](https://code.claude.com/docs/en/setup)。在终端用 `codex login` 或 `claude auth login` 登录，再到设置的「CLI 直连」分组选择对应工具并保存。Bridge 通过标准输入向 `codex exec` 或 `claude -p` 传递 Issue 和预检索片段。Codex 使用 CLI 内置默认模型，以临时会话运行，跳过用户配置并将工具文件访问限定在只读空目录。
 - **只读代码感知 + 可验证代码行链接**：
   - 自动匹配本机已有 Git 仓库（支持 fork 的 `upstream` / `origin` 多 remote），未命中时支持体积提示 + 一键浅克隆，或降级为仅 Issue 模式；
   - 分析前用 `git grep` 返回候选文件、命中行号和原文。
@@ -26,7 +26,7 @@ flowchart LR
   BR -->|gh issue view / REST| API["GitHub Issue & Comments"]
   BR -->|Isolated Git Snapshot\nowner__repo@sha__num| SNAP["Read-Only Snapshot CWD"]
   BR <-->|ACP stdio JSON-RPC| AGENT["Local ACP Agent\n(opencode / devin / codex / claude)"]
-  BR <-->|stdin / stdout| CLI["Claude Code CLI"]
+  BR <-->|stdin / stdout| CLI["Codex CLI / Claude Code CLI"]
   AGENT -.->|Read-Only| SNAP
 ```
 
@@ -43,7 +43,7 @@ flowchart LR
 ### 前置条件
 
 - Node.js `>= 20`、`pnpm >= 9`、`git`
-- 已登录的 Claude Code CLI，或至少一个本机可用的 ACP Agent（例如 `opencode`、`devin`、`gemini`、`codex-acp`、`claude-agent-acp`）
+- 已登录的 Codex CLI、Claude Code CLI，或至少一个本机可用的 ACP Agent（例如 `opencode`、`devin`、`gemini`、`codex-acp`、`claude-agent-acp`）
 - 推荐安装并登录 [GitHub CLI (`gh`)](https://cli.github.com/)（用于完整拉取 Markdown 正文、近期评论及私有仓库 Issue）
 
 ### 1. 安装依赖并构建

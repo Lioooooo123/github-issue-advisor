@@ -10,6 +10,7 @@ import type { ExtensionSettings } from "../../utils/storage.js";
 import { IconArrowLeft, IconCheck, IconExternalLink, IconShieldCheck, IconSync } from "./icons.js";
 
 const agentDownloads = [
+  { id: "codex-cli", label: "Codex CLI", url: "https://developers.openai.com/codex/cli/" },
   { id: "claude-cli", label: "Claude Code CLI", url: "https://code.claude.com/docs/en/setup" },
   { id: "opencode", label: "OpenCode CLI", url: "https://opencode.ai/docs/#cli" },
   { id: "devin", label: "Devin CLI", url: "https://devin.ai/cli" },
@@ -273,7 +274,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="settings-form">
             <span className="field-hint">打开官方安装页，按本机系统安装 CLI 或适配器。</span>
             {agentDownloads.map(({ id, label, url }) => {
-              const agent = paired && liveHealth?.agents.find(item => item.id === id);
+              const agent = paired && liveHealth?.agents.find(item => (item.presetId ?? item.id) === id);
               return (
                 <div className="section-header" key={id} style={{ marginBottom: 0 }}>
                   <a href={url} target="_blank" rel="noopener noreferrer">
@@ -336,7 +337,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <span id="acp-option-error" className="settings-error" role="alert">{missingChoice.name} 的原选项已不可用，请重新选择。</span>
             )}
             {probeData && probeData.options.length === 0 && (
-              <span className="field-hint">{directCli ? "已检测到所需 CLI 参数，分析使用本机默认模型。" : "该 Agent 未暴露可调整的会话参数，将使用默认配置。"}</span>
+              <span className="field-hint">{directCli ? "已检测到所需 CLI 参数。" : "该 Agent 未暴露可调整的会话参数，将使用默认配置。"}</span>
             )}
 
             {probeData && probeData.options.length > 0 && (

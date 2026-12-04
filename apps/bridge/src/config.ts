@@ -12,6 +12,7 @@ import {
 const execFileAsync = promisify(execFile);
 
 export interface AgentRuntimeSpec {
+  presetId?: string;
   transport: "cli" | "acp";
   id: string;
   label: string;
@@ -129,6 +130,26 @@ export function getBuiltinAgentSpecs(): AgentRuntimeSpec[] {
       readOnlyModeCandidates: ["plan"],
       readOnlyVerified: false,
       readOnlyNote: "启动后核对 Gemini CLI 的 plan 只读模式。",
+    },
+    {
+      transport: "cli",
+      id: "codex-cli",
+      presetId: "codex-cli",
+      label: "Codex（CLI 直连）",
+      command: "codex",
+      args: [
+        "exec", "--strict-config", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--ephemeral",
+        "-c", 'approval_policy="never"',
+        "-c", 'default_permissions="issue_advisor"',
+        "-c", 'permissions.issue_advisor.filesystem={":workspace_roots"="read"}',
+        "-c", 'web_search="disabled"', "-c", "project_doc_max_bytes=0", "-c", "skills.include_instructions=false",
+        "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "view_image",
+        "--disable", "image_generation", "--disable", "apps", "--disable", "plugins", "--disable", "hooks",
+        "--disable", "multi_agent", "--disable", "computer_use", "--disable", "memories", "-",
+      ],
+      readOnlyModeCandidates: [],
+      readOnlyVerified: true,
+      readOnlyNote: "使用本机 Codex 登录和 CLI 内置默认模型。每轮在只读空目录中分析 Bridge 提供的内容。",
     },
     {
       transport: "cli",
@@ -334,7 +355,13 @@ export function getAllAgentSpecs(config: BridgeConfigFile): AgentRuntimeSpec[] {
       readOnlyNote: "自定义 Agent，未经只读模式验证，建议谨慎启用",
     }),
   );
-  return [...builtins, ...customs];
+  // Preserve old selected IDs and session options when introducing a new preset.
+  for (const preset of builtins) {
+    if (!preset.presetId) continue;
+    while (customs.some(custom => custom.id === preset.id)) preset.id = "builtin:" + preset.id;
+  }
+  const used = new Set(builtins.map(preset => preset.id));
+  return [...builtins, ...customs.filter(custom => !used.has(custom.id))];
 }
 
 export async function probeAvailableAgents(
@@ -345,6 +372,7 @@ export async function probeAvailableAgents(
     specs.map(async (spec) => ({
       id: spec.id,
       label: spec.label,
+      presetId: spec.presetId,
       transport: spec.transport,
       available: await isCommandAvailable(spec.command),
       readOnlyVerified: spec.readOnlyVerified,

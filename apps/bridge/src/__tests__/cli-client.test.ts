@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
@@ -37,4 +37,36 @@ it.each([
   });
   await expect(running).rejects.toMatchObject({ code });
   expect(checkSnapshotAfterPrompt).toHaveBeenCalledOnce();
+});
+
+it("gives the Codex login command when its provider rejects authentication", async () => {
+  const codex = getBuiltinAgentSpecs().find(agent => agent.id === "codex-cli")!;
+  await expect(runCliAnalysis({
+    spec: { ...codex, command: process.execPath, args: ["-e", "console.error('401 Unauthorized'); process.exit(1)"] },
+    issueKey: "sample/demo#1", snapshotPath: "", promptText: "test", timeoutMs: 5000,
+    checkSnapshotAfterPrompt: async () => null,
+  })).rejects.toMatchObject({code: "agent_auth_required", hint: expect.stringContaining("codex login")});
+});
+
+it.skipIf(process.platform === "win32")("cancels the native process behind a CLI launcher", async () => {
+  const pidFile = path.join(tmpRoot, "child.pid");
+  const launcher = [
+    "const child = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 8000)'], {stdio:'inherit'});",
+    "require('node:fs').writeFileSync(process.argv[1], String(child.pid));",
+  ].join("\n");
+  const controller = new AbortController();
+  const result = runCliAnalysis({
+    spec: { ...preset, command: process.execPath, args: ["-e", launcher, pidFile] },
+    issueKey: "sample/demo#1", snapshotPath: "", promptText: "test", timeoutMs: 10000, signal: controller.signal,
+    checkSnapshotAfterPrompt: async () => null,
+  });
+  try {
+    const pid = await vi.waitFor(async () => Number(await readFile(pidFile, "utf8")));
+    controller.abort();
+    await expect(result).rejects.toMatchObject({code: "analysis_cancelled"});
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow());
+  } finally {
+    controller.abort();
+    await result.catch(() => {});
+  }
 });
