@@ -36,10 +36,10 @@ it("keeps a rejected pairing draft editable and saves only after successful veri
   }
 });
 
-it("requires confirmation and reports a mismatching Bridge readback without saving locally", async () => {
+it.each(["acp", "cli"] as const)("requires confirmation and handles mismatching %s readback", async transport => {
   const health = {
     ok: true, version: "1", selectedAgentId: "a", configPath: "", ghAvailable: false,
-    agents: ["a", "b", "c"].map(id => ({ id, label: id.toUpperCase(), available: true,
+    agents: ["a", "b", "c"].map(id => ({ id, label: id.toUpperCase(), available: true, transport: id === "b" ? transport : "acp" as const,
       readOnlyVerified: true, readOnlyNote: "", commandPreview: id })),
     agentSessionOptions: {}, scanRoots: [], repoOverrides: {},
   };
@@ -49,7 +49,8 @@ it("requires confirmation and reports a mismatching Bridge readback without savi
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     if (url.endsWith("/probe")) return Response.json({
-      agentId: JSON.parse(String(init.body)).agentId, options: [], readOnlyModes: ["plan"],
+      agentId: JSON.parse(String(init.body)).agentId, options: [],
+      readOnlyModes: JSON.parse(String(init.body)).agentId === "b" && transport === "cli" ? [] : ["plan"],
     });
     if (init.method === "PUT") {
       writes();

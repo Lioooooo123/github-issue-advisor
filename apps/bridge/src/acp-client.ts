@@ -21,25 +21,13 @@ import {
   parseAnalysisResult,
   type AgentProbeResponse,
   type AgentSessionOption,
-  type AnalysisResult,
-  type AnalyzeErrorCode,
 } from "@issue-advisor/shared";
+import { AnalysisError, type RunPromptCallbacks, type RunPromptParams, type RunPromptOutput } from "./analysis-runner.js";
 import { getEmptyCwdDir, type AgentRuntimeSpec } from "./config.js";
 
 const READ_ONLY_TOOL_KINDS = new Set(["read", "search", "think"]);
 const IDLE_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_CANCEL_GRACE_MS = 10_000;
-
-export class BridgeAcpError extends Error {
-  constructor(
-    public readonly code: AnalyzeErrorCode,
-    message: string,
-    public readonly hint?: string,
-  ) {
-    super(message);
-    this.name = "BridgeAcpError";
-  }
-}
 
 /**
  * Checks whether a path reported by an ACP tool call stays strictly inside the
@@ -190,26 +178,6 @@ export function decideReadOnlyPermission(
   }
 
   return rejectResponse();
-}
-
-export interface RunPromptCallbacks {
-  onSessionReady?: (readOnlyModeApplied: string | null) => void;
-  onPhaseChange?: (message: string) => void;
-  onToolActivity?: (activity: {
-    title: string;
-    kind?: string;
-    filePath?: string;
-    filesReadCount: number;
-  }) => void;
-  onRepairing?: (validationError: string) => void;
-}
-
-export interface RunPromptOutput {
-  result: AnalysisResult;
-  acpSessionId: string;
-  observedFiles: string[];
-  readOnlyModeApplied: string | null;
-  securityWarnings: string[];
 }
 
 interface ActivePromptCollector {
@@ -678,13 +646,13 @@ export class AcpClientPool {
       const stderr = transport.getStderrTail?.() ?? "";
       const message = formatAcpError(err);
       if (isAuthErrorMessage(`${message} ${stderr}`)) {
-        throw new BridgeAcpError(
+        throw new AnalysisError(
           "agent_auth_required",
           `Agent (${spec.label}) 需要先在终端完成登录鉴权`,
           `请在终端运行 ${spec.command} 完成登录后重试。`,
         );
       }
-      throw new BridgeAcpError(
+      throw new AnalysisError(
         "agent_not_found",
         `启动 ACP Agent (${spec.label}) 失败：${message}`,
         stderr ? `stderr: ${stderr.slice(-300)}` : `请确认命令 "${spec.command}" 已正确安装。`,
@@ -759,7 +727,7 @@ export class AcpClientPool {
       }
     }
 
-    throw new BridgeAcpError(
+    throw new AnalysisError(
       "readonly_unverified",
       `Agent (${spec.label}) 未提供可验证的只读模式（期望：${candidates.join(" / ")}）`,
       "请在设置中切换到支持只读模式的 Agent。",
@@ -838,7 +806,7 @@ export class AcpClientPool {
         (originalMode && (modeOpt?.id !== originalMode.id || modeOpt?.currentValue !== appliedMode)) ||
         (modeOpt && !spec.readOnlyModeCandidates.includes(String(modeOpt.currentValue)))
       ) {
-        throw new BridgeAcpError(
+        throw new AnalysisError(
           "readonly_unverified",
           `应用会话选项 ${optId}=${desired} 后只读模式无法确认（${modeOpt?.currentValue ?? "未知"}），已中止分析。`,
         );
@@ -846,17 +814,7 @@ export class AcpClientPool {
     }
   }
 
-  async runAnalysisPrompt(params: {
-    spec: AgentRuntimeSpec;
-    issueKey: string;
-    snapshotPath: string;
-    promptText: string;
-    timeoutMs: number;
-    sessionOptions?: Record<string, string>;
-    signal?: AbortSignal;
-    checkSnapshotAfterPrompt: () => Promise<string | null>;
-    callbacks?: RunPromptCallbacks;
-  }): Promise<RunPromptOutput> {
+  async runAnalysisPrompt(params: RunPromptParams): Promise<RunPromptOutput> {
     const {
       spec,
       issueKey,
@@ -870,7 +828,7 @@ export class AcpClientPool {
 
     // M2: check pre-aborted signal immediately before spawning or prompting
     if (signal?.aborted) {
-      throw new BridgeAcpError("analysis_cancelled", "分析已取消");
+      throw new AnalysisError("analysis_cancelled", "分析已取消");
     }
 
     const snapshotOriginalRoot = path.resolve(snapshotPath);
@@ -882,7 +840,7 @@ export class AcpClientPool {
 
     // H2: reserve inFlightIssues synchronously before any await
     if (proc.inFlightIssues.has(issueKey)) {
-      throw new BridgeAcpError(
+      throw new AnalysisError(
         "internal_error",
         "该 Issue 正在分析中，请等待当前分析完成或先取消。",
       );
@@ -893,7 +851,7 @@ export class AcpClientPool {
 
     try {
       if (signal?.aborted) {
-        throw new BridgeAcpError("analysis_cancelled", "分析已取消");
+        throw new AnalysisError("analysis_cancelled", "分析已取消");
       }
 
       const optionsSig = JSON.stringify(
@@ -934,7 +892,7 @@ export class AcpClientPool {
             sessionEntry.readOnlyModeApplied,
           );
           if (sessionEntry.invalidated) {
-            throw new BridgeAcpError("readonly_unverified", "配置会话期间 Agent 离开了只读模式。");
+            throw new AnalysisError("readonly_unverified", "配置会话期间 Agent 离开了只读模式。");
           }
         } catch (error) {
           proc.issueSessions.delete(issueKey);
@@ -948,10 +906,10 @@ export class AcpClientPool {
 
       let timedOut = false;
       let boundaryAborted = false;
-      let resolveHardDeadline: ((err: BridgeAcpError) => void) | null = null;
+      let resolveHardDeadline: ((err: AnalysisError) => void) | null = null;
       let graceTimer: NodeJS.Timeout | undefined;
 
-      const scheduleHardKill = (reasonErr: BridgeAcpError) => {
+      const scheduleHardKill = (reasonErr: AnalysisError) => {
         if (graceTimer) return;
         graceTimer = setTimeout(() => {
           // H1: agent ignored cancel -> force dispose process so awaiting prompt cannot hang forever
@@ -961,7 +919,7 @@ export class AcpClientPool {
         graceTimer.unref();
       };
 
-      const cancelSession = (reasonErr: BridgeAcpError) => {
+      const cancelSession = (reasonErr: AnalysisError) => {
         collector.aborted = true;
         proc.connection.agent
           .notify(methods.agent.session.cancel, { sessionId })
@@ -986,7 +944,7 @@ export class AcpClientPool {
           boundaryAborted = true;
           sessionEntry!.invalidated = true;
           cancelSession(
-            new BridgeAcpError(
+            new AnalysisError(
               "internal_error",
               "检测到越界文件访问或模式切换，已中止本次分析。",
             ),
@@ -996,10 +954,10 @@ export class AcpClientPool {
       proc.activeCollectors.set(sessionId, collector);
 
       const onAbort = () =>
-        cancelSession(new BridgeAcpError("analysis_cancelled", "分析已取消"));
+        cancelSession(new AnalysisError("analysis_cancelled", "分析已取消"));
       signal?.addEventListener("abort", onAbort, { once: true });
 
-      const timeoutErr = new BridgeAcpError(
+      const timeoutErr = new AnalysisError(
         "analysis_timeout",
         `ACP Agent 分析超时（超过 ${Math.round(timeoutMs / 1000)} 秒）`,
         "Agent 未在规定时间内完成，已中止本次请求。",
@@ -1015,7 +973,7 @@ export class AcpClientPool {
         text: string,
       ): Promise<{ afterLastTool: string; allText: string }> => {
         if (signal?.aborted) {
-          throw new BridgeAcpError("analysis_cancelled", "分析已取消");
+          throw new AnalysisError("analysis_cancelled", "分析已取消");
         }
         collector.textAfterLastTool = "";
         collector.allAssistantText = "";
@@ -1034,7 +992,7 @@ export class AcpClientPool {
             hardDeadlinePromise,
           ]);
         } catch (err) {
-          if (err instanceof BridgeAcpError) {
+          if (err instanceof AnalysisError) {
             throw err;
           }
           const msg = formatAcpError(err);
@@ -1042,7 +1000,7 @@ export class AcpClientPool {
             throw timeoutErr;
           }
           if (signal?.aborted) {
-            throw new BridgeAcpError("analysis_cancelled", "分析已取消");
+            throw new AnalysisError("analysis_cancelled", "分析已取消");
           }
           if (boundaryAborted) {
             // Let outer handler surface boundary warning cleanly
@@ -1053,7 +1011,7 @@ export class AcpClientPool {
           }
           if (isAuthErrorMessage(msg)) {
             proc.issueSessions.delete(issueKey);
-            throw new BridgeAcpError(
+            throw new AnalysisError(
               "agent_auth_required",
               `Agent (${spec.label}) 鉴权失败：${msg}`,
               `请在终端完成 ${spec.command} 登录后重试，或在设置中切换其他可用 Agent。`,
@@ -1061,14 +1019,14 @@ export class AcpClientPool {
           }
           if (isQuotaOrLimitErrorMessage(msg)) {
             proc.issueSessions.delete(issueKey);
-            throw new BridgeAcpError(
+            throw new AnalysisError(
               "agent_auth_required",
               `Agent (${spec.label}) 触发额度或限流限制：${msg}`,
               `可在设置中切换其他已安装的 ACP Agent，或在终端切换 ${spec.command} 的模型/登录账号后重试。`,
             );
           }
           proc.issueSessions.delete(issueKey);
-          throw new BridgeAcpError("internal_error", `ACP 执行失败：${msg}`);
+          throw new AnalysisError("internal_error", `ACP 执行失败：${msg}`);
         } finally {
           resolveHardDeadline = null;
           snapshotWarning = await params.checkSnapshotAfterPrompt();
@@ -1077,7 +1035,7 @@ export class AcpClientPool {
 
         if (timedOut) throw timeoutErr;
         if (signal?.aborted) {
-          throw new BridgeAcpError("analysis_cancelled", "分析已取消");
+          throw new AnalysisError("analysis_cancelled", "分析已取消");
         }
 
         return {
@@ -1118,7 +1076,7 @@ export class AcpClientPool {
         const firstOutput = await executePrompt(promptText);
         const warningsAfterFirst = buildSecurityWarnings();
         if (boundaryAborted && warningsAfterFirst.length > 0) {
-          throw new BridgeAcpError(
+          throw new AnalysisError(
             "readonly_unverified",
             warningsAfterFirst.join(" "),
             "为防止敏感文件泄露，本次分析已中止。",
@@ -1136,14 +1094,14 @@ export class AcpClientPool {
           };
         }
 
-        if (snapshotWarning) throw new BridgeAcpError("snapshot_dirty", snapshotWarning);
+        if (snapshotWarning) throw new AnalysisError("snapshot_dirty", snapshotWarning);
 
         // Single repair turn inside the same ACP session
         callbacks?.onRepairing?.(parsedFirst.error);
         const repairedOutput = await executePrompt(buildRepairPrompt(parsedFirst.error));
         const warningsAfterRepair = buildSecurityWarnings();
         if (boundaryAborted && warningsAfterRepair.length > 0) {
-          throw new BridgeAcpError(
+          throw new AnalysisError(
             "readonly_unverified",
             warningsAfterRepair.join(" "),
             "为防止敏感文件泄露，本次分析已中止。",
@@ -1161,7 +1119,7 @@ export class AcpClientPool {
           };
         }
 
-        throw new BridgeAcpError(
+        throw new AnalysisError(
           "json_repair_failed",
           `模型返回格式未能通过校验（自动修复 1 次后仍失败）：${parsedSecond.error}`,
           "可点击重试，或在设置中切换其他已验证 Agent。",

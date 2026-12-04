@@ -10,6 +10,7 @@ import type { ExtensionSettings } from "../../utils/storage.js";
 import { IconArrowLeft, IconCheck, IconExternalLink, IconShieldCheck, IconSync } from "./icons.js";
 
 const agentDownloads = [
+  { id: "claude-cli", label: "Claude Code CLI", url: "https://code.claude.com/docs/en/setup" },
   { id: "opencode", label: "OpenCode CLI", url: "https://opencode.ai/docs/#cli" },
   { id: "devin", label: "Devin CLI", url: "https://devin.ai/cli" },
   { id: "gemini", label: "Gemini CLI", url: "https://geminicli.com/docs/get-started/installation/" },
@@ -89,6 +90,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const activeAgent = liveHealth?.agents.find((agent) => agent.id === effectiveAgentId);
 
+  const directCli = activeAgent?.transport === "cli";
+
   useEffect(() => {
     ++probeSequence.current;
     setProbeData(null);
@@ -113,7 +116,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     return value !== undefined && !option.options.some(choice => choice.value === value);
   });
   const cannotApply = agentChanged && (!activeAgent?.available || probing ||
-    probeData?.agentId !== effectiveAgentId || !probeData?.readOnlyModes.length || !!missingChoice);
+    probeData?.agentId !== effectiveAgentId || (!directCli && !probeData?.readOnlyModes.length) || !!missingChoice);
 
   const checkInstalls = async () => {
     setCheckingInstalls(true);
@@ -231,6 +234,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <label htmlFor="agent-select">默认分析 Agent</label>
           <select
             id="agent-select"
+            aria-describedby={paired && activeAgent ? "agent-help" : undefined}
             value={effectiveAgentId}
             onChange={(e) => {
               const nextId = e.target.value;
@@ -242,16 +246,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             {!liveHealth || !paired ? (
               <option value="">请先测试连接获取本机 Agent 列表</option>
             ) : (
-              liveHealth.agents.map((a) => (
-                <option key={a.id} value={a.id} disabled={!a.available}>
-                  {a.label}{" "}
-                  {a.available ? (a.readOnlyVerified ? "· 只读已验证" : "· 未验证") : "· 未安装"}
-                </option>
-              ))
+              (["cli", "acp"] as const).map(transport => {
+                const agents = liveHealth.agents.filter(a => (a.transport ?? "acp") === transport);
+                return agents.length > 0 && (
+                  <optgroup key={transport} label={transport === "cli" ? "CLI 直连" : "ACP 协议"}>
+                    {agents.map(a => (
+                      <option key={a.id} value={a.id} disabled={!a.available}>
+                        {a.label} {a.available ? (a.transport === "cli" ? "" : a.readOnlyVerified ? "· 只读已验证" : "· 未验证") : "· 未安装"}
+                      </option>
+                    ))}
+                  </optgroup>
+                );
+              })
             )}
           </select>
           {paired && activeAgent && (
-            <span className="field-hint" style={{ display: "flex", alignItems: "center", gap: 4 }}>
+            <span id="agent-help" className="field-hint" style={{ display: "flex", alignItems: "center", gap: 4 }}>
               <IconShieldCheck size={12} />
               {activeAgent.readOnlyNote}
             </span>
@@ -289,7 +299,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="acp-options-box">
             <div className="section-header" style={{ marginBottom: 4 }}>
               <span className="section-title">
-                模型与运行参数
+                {directCli ? "CLI 运行环境" : "模型与运行参数"}
               </span>
               <button
                 type="button"
@@ -305,12 +315,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   );
                 }}
               >
-                <IconSync size={11} /> {probing ? "读取中…" : probeError ? "重试探测" : "刷新参数"}
+                <IconSync size={11} /> {probing ? "读取中…" : probeError ? "重试探测" : directCli ? "重新检测" : "刷新参数"}
               </button>
             </div>
 
             {probing && !probeData && (
-              <span className="field-hint">正在向 {activeAgent.label} 探测可用模型与性能选项...</span>
+              <span className="field-hint">{directCli ? "正在检测本机 CLI 运行参数…" : `正在向 ${activeAgent.label} 探测可用模型与性能选项…`}</span>
             )}
 
             {probeError && (
@@ -319,14 +329,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </span>
             )}
 
-            {probeData && probeData.readOnlyModes.length === 0 && (
+            {probeData && !directCli && probeData.readOnlyModes.length === 0 && (
               <span className="settings-error" role="alert">该 Agent 未提供只读模式，无法用于分析。请选择其他 Agent。</span>
             )}
             {missingChoice && (
               <span id="acp-option-error" className="settings-error" role="alert">{missingChoice.name} 的原选项已不可用，请重新选择。</span>
             )}
             {probeData && probeData.options.length === 0 && (
-              <span className="field-hint">该 Agent 未暴露可调整的会话参数，将使用默认配置。</span>
+              <span className="field-hint">{directCli ? "已检测到所需 CLI 参数，分析使用本机默认模型。" : "该 Agent 未暴露可调整的会话参数，将使用默认配置。"}</span>
             )}
 
             {probeData && probeData.options.length > 0 && (

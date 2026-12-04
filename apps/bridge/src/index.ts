@@ -11,7 +11,7 @@ async function main() {
   });
   console.log("");
   console.log("=======================================================");
-  console.log("  GitHub Issue Advisor — Local ACP Bridge");
+  console.log("  GitHub Issue Advisor — Local Bridge");
   console.log("=======================================================");
   console.log(`  URL:     http://127.0.0.1:${handle.port}`);
   console.log(`  Agent:   ${handle.config.selectedAgentId}`);
@@ -22,7 +22,7 @@ async function main() {
   console.log("");
 
   const shutdown = async () => {
-    console.log("\nShutting down ACP Bridge...");
+    console.log("\nShutting down Bridge...");
     await stopPairing?.();
     await handle.close();
     process.exit(0);
@@ -33,6 +33,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error("Failed to start ACP Bridge:", err);
+  console.error("Failed to start Bridge:", err);
   process.exit(1);
 });

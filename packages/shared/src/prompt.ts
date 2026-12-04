@@ -9,6 +9,7 @@ export interface PromptBuildInput {
   issue: IssueSnapshot;
   repoContext: RepoContext;
   presearch: PresearchResult | null;
+  presearchOnly?: boolean;
   previousSupplements: string[];
   previousResult: AnalysisResult | null;
   newSupplement: string | null;
@@ -79,7 +80,9 @@ export function buildAnalysisPrompt(input: PromptBuildInput): string {
 4. **最终输出格式**：你最后一条回复必须**只输出一个合法 JSON 对象**（可用 \`\`\`json 包裹，不要在 JSON 前后附加无关解释），严格符合下文 Schema。`,
   );
 
-  if (repoContext.mode !== "issue_only") {
+  if (input.presearchOnly && repoContext.mode !== "issue_only") {
+    sections.push("仓库线索由 Bridge 从隔离快照预检索，并列在下方。仅依据提供的片段引用文件与行号；证据不足时列为待澄清项。");
+  } else if (repoContext.mode !== "issue_only") {
     sections.push(
       `## 仓库代码上下文与探索要求
 - 当前工作目录是仓库 \`${issue.owner}/${issue.repo}\` 的**只读快照**（分支 \`${repoContext.branch ?? "HEAD"}\`，commit \`${repoContext.commitShort ?? "unknown"}\`）。
@@ -170,7 +173,7 @@ ${sanitizeDelimiterText(newSupplement)}
    - 若本次新背景已经回答了某条待澄清项：保留其原 \`id\`，将 \`status\` 改为 \`"resolved"\`，并在 \`resolvedBy\` 引用新背景。
    - 此前版本已经 \`resolved\` 的条目也请保留其 \`id\` 与 \`resolved\` 状态，不要静默丢弃。
    - 若新背景引入了新的未知点，可追加新的 \`status: "open"\` 条目。
-3. 若新背景涉及之前未查看的代码模块，请继续只读查阅相关源码后再输出更新后的 JSON。
+3. ${input.presearchOnly || repoContext.mode === "issue_only" ? "若新背景涉及其他模块，依据本轮提供的证据分析；缺少相关源码时列入待澄清项。" : "若新背景涉及之前未查看的代码模块，请继续只读查阅相关源码后再输出更新后的 JSON。"}
 4. 在 \`changeNote\` 中用 1–2 句话精炼总结本次新背景对方案带来的实质变化。`);
   } else {
     sections.push(`## 本次任务：生成首版 Issue 处理建议

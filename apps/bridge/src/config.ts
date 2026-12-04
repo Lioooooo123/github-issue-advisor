@@ -12,6 +12,7 @@ import {
 const execFileAsync = promisify(execFile);
 
 export interface AgentRuntimeSpec {
+  transport: "cli" | "acp";
   id: string;
   label: string;
   command: string;
@@ -68,6 +69,7 @@ export function getEmptyCwdDir(): string {
 export function getBuiltinAgentSpecs(): AgentRuntimeSpec[] {
   return [
     {
+      transport: "acp",
       id: "opencode",
       label: "OpenCode (ACP)",
       command: "opencode",
@@ -86,6 +88,7 @@ export function getBuiltinAgentSpecs(): AgentRuntimeSpec[] {
       readOnlyNote: "已验证：切入 plan 模式 + OPENCODE_CONFIG_CONTENT 禁用 bash/edit/webfetch",
     },
     {
+      transport: "acp",
       id: "devin",
       label: "Devin CLI (ACP)",
       command: "devin",
@@ -95,6 +98,7 @@ export function getBuiltinAgentSpecs(): AgentRuntimeSpec[] {
       readOnlyNote: "已验证：切入 ask 模式（仅回答问题不改代码）+ 快照隔离",
     },
     {
+      transport: "acp",
       id: "codex-acp",
       label: "Codex (ACP)",
       command: "codex-acp",
@@ -107,6 +111,7 @@ export function getBuiltinAgentSpecs(): AgentRuntimeSpec[] {
       readOnlyNote: "已验证：read-only OS 级沙箱模式",
     },
     {
+      transport: "acp",
       id: "claude-agent-acp",
       label: "Claude Code (ACP)",
       command: "claude-agent-acp",
@@ -116,13 +121,25 @@ export function getBuiltinAgentSpecs(): AgentRuntimeSpec[] {
       readOnlyNote: "已验证：切入 plan 模式 + 隔离快照",
     },
     {
+      transport: "acp",
       id: "gemini",
-      label: "Gemini CLI",
+      label: "Gemini CLI (ACP)",
       command: "gemini",
       args: ["--acp", "--approval-mode=plan"],
       readOnlyModeCandidates: ["plan"],
       readOnlyVerified: false,
       readOnlyNote: "启动后核对 Gemini CLI 的 plan 只读模式。",
+    },
+    {
+      transport: "cli",
+      id: "claude-cli",
+      label: "Claude Code（CLI 直连）",
+      command: "claude",
+      args: ["-p", "--safe-mode", "--strict-mcp-config", "--tools", "", "--disallowedTools", "mcp__*",
+        "--disable-slash-commands", "--no-session-persistence", "--output-format", "text"],
+      readOnlyModeCandidates: [],
+      readOnlyVerified: true,
+      readOnlyNote: "使用本机 Claude 登录。每轮独立运行，仅读取 Bridge 提供的 Issue 和代码片段。",
     },
   ];
 }
@@ -306,6 +323,7 @@ export function getAllAgentSpecs(config: BridgeConfigFile): AgentRuntimeSpec[] {
   const builtins = getBuiltinAgentSpecs();
   const customs: AgentRuntimeSpec[] = Object.entries(config.customAgents ?? {}).map(
     ([id, custom]) => ({
+      transport: "acp",
       id,
       label: `${custom.label} (自定义 · 未验证)`,
       command: custom.command,
@@ -327,6 +345,7 @@ export async function probeAvailableAgents(
     specs.map(async (spec) => ({
       id: spec.id,
       label: spec.label,
+      transport: spec.transport,
       available: await isCommandAvailable(spec.command),
       readOnlyVerified: spec.readOnlyVerified,
       readOnlyNote: spec.readOnlyNote,

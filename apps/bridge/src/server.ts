@@ -14,7 +14,7 @@ import {
   type IssueSnapshot,
   type RepoContext,
 } from "@issue-advisor/shared";
-import { AcpClientPool, BridgeAcpError, type AcpTransportFactory } from "./acp-client.js";
+import { AcpClientPool, type AcpTransportFactory } from "./acp-client.js";
 import {
   getAllAgentSpecs,
   getConfigPath,
@@ -24,6 +24,8 @@ import {
   saveConfig,
   type BridgeConfigFile,
 } from "./config.js";
+import { AnalysisError } from "./analysis-runner.js";
+import { probeCli, runCliAnalysis } from "./cli-client.js";
 import { fetchIssueWithFallback, isGhAuthenticated } from "./issue.js";
 import { runPresearch } from "./presearch.js";
 import {
@@ -166,7 +168,7 @@ function startSseHeartbeat(res: ServerResponse): () => void {
 
 function assertNotAborted(signal: AbortSignal): void {
   if (signal.aborted) {
-    throw new BridgeAcpError("analysis_cancelled", "分析已取消");
+    throw new AnalysisError("analysis_cancelled", "分析已取消");
   }
 }
 
@@ -340,7 +342,7 @@ export async function startBridgeServer(
           return;
         }
         try {
-          const probed = await acpPool.probeAgentOptions(spec);
+          const probed = spec.transport === "cli" ? await probeCli(spec) : await acpPool.probeAgentOptions(spec);
           probeCache.set(spec.id, { data: probed, cachedAt: Date.now() });
           sendJson(res, 200, probed, auth.corsOrigin);
         } catch (err) {
@@ -363,13 +365,18 @@ export async function startBridgeServer(
           return;
         }
         const specs = getAllAgentSpecs(config);
-        if (!specs.some((s) => s.id === parsed.data.selectedAgentId)) {
+        const selected = specs.find(s => s.id === parsed.data.selectedAgentId);
+        if (!selected) {
           sendJson(
             res,
             400,
             { code: "unknown_agent", message: `Unknown agentId: ${parsed.data.selectedAgentId}` },
             auth.corsOrigin,
           );
+          return;
+        }
+        if (selected.transport === "cli" && Object.keys(parsed.data.agentSessionOptions ?? {}).length) {
+          sendJson(res, 400, {code: "forbidden_option", message: "CLI 使用本机默认配置。"}, auth.corsOrigin);
           return;
         }
         let nextAgentSessionOptions = { ...(config.agentSessionOptions ?? {}) };
@@ -673,7 +680,7 @@ export async function startBridgeServer(
                     resolved.candidates.find((c) => c.path === reqData.selectedLocalPath)) ||
                   resolved.candidates[0];
                 if (!chosenCandidate) {
-                  throw new BridgeAcpError("repo_not_found", "未找到可用的本地仓库路径");
+                  throw new AnalysisError("repo_not_found", "未找到可用的本地仓库路径");
                 }
                 broadcast(run, {
                   type: "status",
@@ -702,7 +709,7 @@ export async function startBridgeServer(
                   mode: "cached_clone",
                 });
               } else {
-                throw new BridgeAcpError(
+                throw new AnalysisError(
                   "repo_not_found",
                   `本机未找到 ${issue.owner}/${issue.repo}`,
                   resolved.repoSizeKb
@@ -722,7 +729,10 @@ export async function startBridgeServer(
                 stage: "presearching",
                 message: "正在快速预检索候选代码文件...",
               });
-              presearch = await runPresearch(repoContext.snapshotPath, issue);
+              const cliSupplements = spec.transport === "cli"
+                ? [reqData.supplement ?? "", ...reqData.previousSupplements.slice().reverse()]
+                : undefined;
+              presearch = await runPresearch(repoContext.snapshotPath, issue, cliSupplements);
               assertNotAborted(signal);
               broadcast(run, {
                 type: "presearch",
@@ -735,6 +745,7 @@ export async function startBridgeServer(
               issue,
               repoContext,
               presearch,
+              presearchOnly: spec.transport === "cli",
               previousSupplements: reqData.previousSupplements,
               previousResult: reqData.previousResult,
               newSupplement: reqData.supplement,
@@ -744,14 +755,15 @@ export async function startBridgeServer(
             broadcast(run, {
               type: "status",
               stage: "starting_agent",
-              message: `正在连接 ${spec.label} 并校验只读模式...`,
+              message: spec.transport === "cli" ? `正在启动 ${spec.label}...` : `正在连接 ${spec.label} 并校验只读模式...`,
             });
 
             const timeoutMs = reqData.supplement
               ? config.followUpTimeoutMs
               : config.initialTimeoutMs;
 
-            const acpOut = await acpPool.runAnalysisPrompt({
+            const runPrompt = spec.transport === "cli" ? runCliAnalysis : acpPool.runAnalysisPrompt.bind(acpPool);
+            const output = await runPrompt({
               spec,
               issueKey: issue.key,
               snapshotPath: repoContext.snapshotPath!,
@@ -808,17 +820,18 @@ export async function startBridgeServer(
               message: "正在校验快照洁净度与代码引用行号...",
             });
 
-            const warnings: string[] = [...acpOut.securityWarnings];
+            const warnings: string[] = [...output.securityWarnings];
             const diffNormalized = normalizeAndVerifyDiff(
               reqData.previousResult,
-              acpOut.result,
+              output.result,
               reqData.supplement,
             );
             const verified = await verifyAndEnrichResult(
               diffNormalized,
               repoContext,
-              acpOut.observedFiles,
+              output.observedFiles,
             );
+            assertNotAborted(signal);
             if (warnings.length > 0) {
               verified.untrustedWarning = warnings.join(" ");
             }
@@ -831,7 +844,7 @@ export async function startBridgeServer(
               issueSnapshot: issue,
               result: verified,
               repoContext,
-              acpSessionId: acpOut.acpSessionId,
+              acpSessionId: output.acpSessionId,
               agentId: spec.id,
               elapsedMs,
               supplement: reqData.supplement,
@@ -842,16 +855,16 @@ export async function startBridgeServer(
               runId,
               result: verified,
               repoContext,
-              acpSessionId: acpOut.acpSessionId,
+              acpSessionId: output.acpSessionId,
               agentId: spec.id,
               elapsedMs,
               supplement: reqData.supplement,
             });
           } catch (err) {
             const bridgeErr =
-              err instanceof BridgeAcpError
+              err instanceof AnalysisError
                 ? err
-                : new BridgeAcpError(
+                : new AnalysisError(
                     "internal_error",
                     err instanceof Error ? err.message : String(err),
                   );

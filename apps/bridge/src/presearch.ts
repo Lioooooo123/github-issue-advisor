@@ -46,13 +46,7 @@ const STOP_WORDS = new Set([
 /**
  * Extracts high-signal code identifiers, file paths, and error symbols from issue text.
  */
-export function extractSearchTerms(issue: IssueSnapshot): string[] {
-  const combined = [
-    issue.title,
-    issue.body,
-    ...issue.comments.map((c) => c.body),
-  ].join("\n");
-
+function extractSearchTermsFromText(combined: string): string[] {
   const ranked = new Map<string, number>();
   const addTerm = (term: string, weight: number) => {
     const clean = term.trim().replace(/^['"`(]+|['"`),.:;]+$/g, "");
@@ -93,6 +87,10 @@ export function extractSearchTerms(issue: IssueSnapshot): string[] {
     .map(([term]) => term);
 }
 
+export function extractSearchTerms(issue: IssueSnapshot): string[] {
+  return extractSearchTermsFromText([issue.title, issue.body, ...issue.comments.map(c => c.body)].join("\n"));
+}
+
 /**
  * Cheap 1-2 second pre-search on the isolated git snapshot to seed the ACP agent
  * and give immediate candidate feedback in the Side Panel.
@@ -100,8 +98,10 @@ export function extractSearchTerms(issue: IssueSnapshot): string[] {
 export async function runPresearch(
   snapshotPath: string,
   issue: IssueSnapshot,
+  cliSupplements?: string[],
 ): Promise<PresearchResult> {
-  const terms = extractSearchTerms(issue);
+  const addedTerms = (cliSupplements ?? []).flatMap(extractSearchTermsFromText);
+  const terms = [...new Set([...addedTerms, ...extractSearchTerms(issue)])].slice(0, 12);
 
   const [topLevelEntries, readmeExcerpt] = await Promise.all([
     readTopLevelEntries(snapshotPath),
@@ -175,6 +175,18 @@ export async function runPresearch(
     }),
   );
 
+  if (cliSupplements) {
+    await Promise.all([...namedFiles].map(async file => {
+      const entry = fileMatches.get(file)!;
+      if (entry.lines.size) return;
+      const prefix = await readSnapshotPrefix(snapshotPath, file);
+      for (const [i, line] of (prefix ?? "").split(/\r?\n/).entries()) {
+        if (line.trim()) entry.lines.set(i + 1, line.trim().slice(0, 140));
+        if (entry.lines.size === 3) break;
+      }
+    }));
+  }
+
   const candidates: PresearchCandidate[] = Array.from(fileMatches.entries())
     .sort(([pathA, a], [pathB, b]) =>
       Number(namedFiles.has(pathB)) - Number(namedFiles.has(pathA)) ||
@@ -213,18 +225,30 @@ async function readTopLevelEntries(snapshotPath: string): Promise<string[]> {
   }
 }
 
-async function readReadmeExcerpt(snapshotPath: string): Promise<string | null> {
-  const names = ["README.md", "readme.md", "README.MD", "README"];
-  for (const name of names) {
+// Read bounded text from a regular file inside the snapshot. README and named files may be symlinks.
+async function readSnapshotPrefix(root: string, file: string): Promise<string | null> {
+  try {
+    const [realRoot, realFile] = await Promise.all([fs.realpath(root), fs.realpath(path.join(root, file))]);
+    if (!realFile.startsWith(realRoot + path.sep)) return null;
+    if (!(await fs.stat(realFile)).isFile()) return null;
+    const handle = await fs.open(realFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
     try {
-      const text = await fs.readFile(path.join(snapshotPath, name), "utf8");
-      const trimmed = text.trim();
-      if (trimmed) {
-        return trimmed.length > 2000 ? `${trimmed.slice(0, 2000)}\n...[截断]` : trimmed;
-      }
-    } catch {
-      // try next
+      const buffer = Buffer.alloc(8192);
+      const { bytesRead } = await handle.read(buffer);
+      const bytes = buffer.subarray(0, bytesRead);
+      return bytes.includes(0) ? null : bytes.toString("utf8");
+    } finally {
+      await handle.close();
     }
+  } catch {
+    return null;
+  }
+}
+
+async function readReadmeExcerpt(snapshotPath: string): Promise<string | null> {
+  for (const name of ["README.md", "readme.md", "README.MD", "README"]) {
+    const text = (await readSnapshotPrefix(snapshotPath, name))?.trim();
+    if (text) return text.length > 2000 ? text.slice(0, 2000) + "\n...[截断]" : text;
   }
   return null;
 }

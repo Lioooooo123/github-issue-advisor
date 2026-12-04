@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agent, methods, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
 import { FIXED_EXTENSION_ID, type IssueSnapshot } from "@issue-advisor/shared";
 import { decideReadOnlyPermission } from "../acp-client.js";
@@ -23,6 +23,7 @@ import {
   verifySnapshotClean,
 } from "../repo.js";
 import { startBridgeServer, type BridgeServerHandle } from "../server.js";
+import * as verification from "../verify.js";
 import { verifyAndEnrichResult } from "../verify.js";
 
 const execFileAsync = promisify(execFile);
@@ -366,6 +367,20 @@ describe("Bridge unit tests", () => {
     });
   });
 
+  it("grounds CLI follow-ups in newly named files and skips README links outside the snapshot", async () => {
+    const repo = path.join(tmpRoot, "repo");
+    await createSampleGitRepo(repo);
+    const outside = path.join(tmpRoot, "outside.txt");
+    await fs.writeFile(outside, "external fixture");
+    await fs.unlink(path.join(repo, "README.md"));
+    await fs.symlink(outside, path.join(repo, "README.md"));
+    const result = await runPresearch(repo, makeIssue(1), ["请查看 src/a..b.ts"]);
+    expect(result.readmeExcerpt).toBeNull();
+    expect(result.candidates).toContainEqual(expect.objectContaining({
+      path: "src/a..b.ts", sampleLines: [{line: 1, text: "export const ok = true;"}],
+    }));
+  });
+
   it("detects ~/dev, ~/repos, ~/Developer, ~/Documents/GitHub and expands ~ in config paths", async () => {
     const fakeHome = path.join(tmpRoot, "fake-home");
     await fs.mkdir(path.join(fakeHome, "dev"), { recursive: true });
@@ -425,6 +440,59 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
       process.env.ISSUE_ADVISOR_HOME = prevHome;
     }
     await fs.rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("analyzes through a direct CLI without opening an ACP session", async () => {
+    const oldPath = process.env.PATH;
+    const bin = path.join(tmpRoot, "bin");
+    await fs.mkdir(bin);
+    const log = path.join(tmpRoot, "invocation.json");
+    await fs.writeFile(path.join(bin, "claude"), [
+      "#!/usr/bin/env node",
+      "const fs = require('node:fs');",
+      "const args = process.argv.slice(2);",
+      "const prompt = fs.readFileSync(0, 'utf8');",
+      `fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify({args, prompt, cwd: process.cwd()}));`,
+      "console.log(JSON.stringify({summary:'CLI result',steps:[{id:'s1',text:'check'}]}));",
+    ].join("\n"), { mode: 0o700 });
+    process.env.PATH = bin + path.delimiter + oldPath;
+    try {
+      handle = await startBridgeServer({ port: 0, token: "test", config: {
+        port: 0, selectedAgentId: "claude-cli", scanRoots: [], repoOverrides: {},
+        customAgents: {}, initialTimeoutMs: 5000, followUpTimeoutMs: 5000,
+      }, transportFactory: () => { throw new Error("unexpected ACP connection"); } });
+      const base = `http://127.0.0.1:${handle.port}`;
+      const headers = { Authorization: "Bearer test", "Content-Type": "application/json" };
+      const issue = makeIssue(73);
+      const response = await fetch(base + "/api/analyze", { method: "POST", headers,
+        body: JSON.stringify({ issueSnapshot: issue, repoModePreference: "issue_only" }) });
+      expect(response.status).toBe(200);
+      expect(await parseSseEvents(response)).toContainEqual({ event: "result",
+        data: expect.objectContaining({ agentId: "claude-cli", acpSessionId: null,
+          result: expect.objectContaining({summary: "CLI result"}) }) });
+      const invocation = JSON.parse(await fs.readFile(log, "utf8"));
+      expect(invocation.prompt).toContain(issue.title);
+      expect(invocation.args).toEqual(expect.arrayContaining(["--tools", "", "--strict-mcp-config", "--safe-mode"]));
+      expect(await fs.realpath(invocation.cwd)).toBe(await fs.realpath(path.join(process.env.ISSUE_ADVISOR_HOME!, "empty-cwd")));
+      const unsupported = await fetch(base + "/api/config", { method: "PUT", headers,
+        body: JSON.stringify({selectedAgentId: "claude-cli", agentSessionOptions: {model:"x"}}) });
+      expect(unsupported.status).toBe(400);
+      const verify = vi.spyOn(verification, "verifyAndEnrichResult").mockImplementationOnce(async result => {
+        await fetch(base + "/api/analyze/cancel", { method: "POST", headers, body: JSON.stringify({issueKey:issue.key}) });
+        return result;
+      });
+      try {
+        const second = await fetch(base + "/api/analyze", { method: "POST", headers,
+          body: JSON.stringify({issueSnapshot: issue, repoModePreference:"issue_only"}) });
+        const events = await parseSseEvents(second);
+        expect(events.some(item => item.event === "result")).toBe(false);
+        expect(events).toContainEqual({event:"error", data:expect.objectContaining({code:"analysis_cancelled"})});
+      } finally {
+        verify.mockRestore();
+      }
+    } finally {
+      process.env.PATH = oldPath;
+    }
   });
 
   it("enforces security matrix (no Origin, Origin: null, bad Host), single-flight join, auto-repair, session reuse, and dirty snapshot detection", async () => {

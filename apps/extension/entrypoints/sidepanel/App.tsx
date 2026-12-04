@@ -952,7 +952,7 @@ export const App: React.FC = () => {
               </a>
             </>
           ) : (
-            <span className="topbar-title">GitHub Issue Advisor (ACP)</span>
+            <span className="topbar-title">GitHub Issue Advisor</span>
           )}
         </div>
         <div className="menu-wrap">
@@ -1179,10 +1179,10 @@ export const App: React.FC = () => {
             {connState === "unreachable" && (
               <div className="state-card">
                 <div className="state-title">
-                  <IconAlert size={14} /> 本地 ACP Bridge 未启动
+                  <IconAlert size={14} /> 本地 Bridge 未启动
                 </div>
                 <p className="state-desc">
-                  本扩展通过本地 Bridge 驱动你电脑上的 ACP Agent 只读查阅仓库代码。请先在项目目录启动 Bridge：
+                  本扩展通过本地 Bridge 连接本机 ACP Agent 或 CLI，结合仓库代码分析 Issue。请先在项目目录启动 Bridge：
                 </p>
                 <div className="code-box">pnpm dev:bridge</div>
                 <div className="state-actions">
@@ -1287,7 +1287,7 @@ export const App: React.FC = () => {
                   {uiError.code === "repo_needs_clone"
                     ? "本机未找到该仓库"
                     : uiError.code === "agent_auth_required"
-                      ? "ACP Agent 鉴权或额度受限"
+                      ? "Agent 鉴权或额度受限"
                       : uiError.code === "readonly_unverified"
                         ? "无法核对该 Agent 的只读模式"
                         : uiError.code === "json_repair_failed"

@@ -145,6 +145,7 @@ export const PresearchResultSchema = z.object({
 export type PresearchResult = z.infer<typeof PresearchResultSchema>;
 
 export const AgentPresetInfoSchema = z.object({
+  transport: z.enum(["acp", "cli"]).optional(), // absent on older Bridges
   id: z.string(),
   label: z.string(),
   available: z.boolean(),
