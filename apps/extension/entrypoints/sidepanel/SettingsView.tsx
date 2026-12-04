@@ -13,7 +13,12 @@ interface SettingsViewProps {
   settings: ExtensionSettings;
   health: BridgeHealth | null;
   onBack: () => void;
-  onSaved: (nextSettings: ExtensionSettings, nextHealth: BridgeHealth | null) => void;
+  onSaved: (nextSettings: ExtensionSettings, nextHealth: BridgeHealth) => void | Promise<void>;
+}
+
+function sameOptions(left: Record<string, string>, right: Record<string, string>) {
+  return Object.keys(left).length === Object.keys(right).length &&
+    Object.entries(left).every(([key, value]) => right[key] === value);
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
@@ -25,6 +30,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [bridgeUrl, setBridgeUrl] = useState(settings.bridgeUrl);
   const [token, setToken] = useState(settings.token);
   const [selectedAgentId, setSelectedAgentId] = useState(health?.selectedAgentId ?? "");
+  const [reviewing, setReviewing] = useState(false);
+  const [connectionOpen, setConnectionOpen] = useState(!health);
   const [testing, setTesting] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ kind: "ok" | "err"; text: string; field?: "url" | "token" } | null>(null);
   const [liveHealth, setLiveHealth] = useState<BridgeHealth | null>(health);
@@ -94,7 +101,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     return () => { ++probeSequence.current; };
   }, [paired, settings.bridgeUrl, settings.token, effectiveAgentId, liveHealth, loadAgentOptions]);
 
+  const activeAgent = liveHealth?.agents.find((a) => a.id === effectiveAgentId);
+  const savedOptions = liveHealth?.agentSessionOptions?.[effectiveAgentId] ?? {};
+  const agentChanged = paired && !!liveHealth && (
+    effectiveAgentId !== liveHealth.selectedAgentId || !sameOptions(savedOptions, draftSessionOptions)
+  );
+  const missingChoice = probeData?.options.find(option => {
+    const value = draftSessionOptions[option.id];
+    return value !== undefined && !option.options.some(choice => choice.value === value);
+  });
+  const cannotApply = agentChanged && (!activeAgent?.available || probing ||
+    probeData?.agentId !== effectiveAgentId || !probeData?.readOnlyModes.length || !!missingChoice);
+
   const handleTestAndSave = async () => {
+    if (testing || cannotApply) return;
+    if (agentChanged && !reviewing) {
+      setReviewing(true);
+      setStatusMsg(null);
+      return;
+    }
     setTesting(true);
     setStatusMsg(null);
     const cleanedUrl = (bridgeUrl.trim() || "http://127.0.0.1:4319").replace(/\/+$/, "");
@@ -102,6 +127,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
     if (!/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(cleanedUrl)) {
       setTesting(false);
+      setConnectionOpen(true);
       setStatusMsg({
         kind: "err",
         field: "url",
@@ -112,64 +138,47 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
     if (!cleanedToken) {
       setTesting(false);
+      setConnectionOpen(true);
       setStatusMsg({ kind: "err", field: "token", text: "请输入配对 Token 后再测试连接。" });
       return;
     }
 
+    let phase: "connect" | "update" | "verify" | "local" = "connect";
     try {
-      const nextHealth = await fetchBridgeHealth(cleanedUrl, cleanedToken);
-      let finalAgentId = selectedAgentId || nextHealth.selectedAgentId;
-      const cleanSessionOpts: Record<string, string> = {};
-      if (probeData && probeData.agentId === finalAgentId) {
-        for (const [k, v] of Object.entries(draftSessionOptions)) {
-          if (k.toLowerCase() !== "mode" && v.trim()) {
-            cleanSessionOpts[k] = v.trim();
-          }
+      let nextHealth = await fetchBridgeHealth(cleanedUrl, cleanedToken);
+      if (agentChanged) {
+        if (!nextHealth.agents.some(agent => agent.id === effectiveAgentId && agent.available)) {
+          setStatusMsg({ kind: "err", text: "所选 Agent 已不可用。请选择其他 Agent 或检查本机安装。" });
+          return;
+        }
+        phase = "update";
+        await updateSelectedAgent(cleanedUrl, cleanedToken, effectiveAgentId, draftSessionOptions);
+        phase = "verify";
+        nextHealth = await fetchBridgeHealth(cleanedUrl, cleanedToken);
+        if (nextHealth.selectedAgentId !== effectiveAgentId ||
+            !sameOptions(nextHealth.agentSessionOptions?.[effectiveAgentId] ?? {}, draftSessionOptions)) {
+          setStatusMsg({ kind: "err", text: "Bridge 返回的配置与所选配置不一致。请重新核对后再保存。" });
+          return;
         }
       }
-
-      const shouldUpdateConfig =
-        finalAgentId !== nextHealth.selectedAgentId ||
-        (probeData && probeData.agentId === finalAgentId);
-
-      if (shouldUpdateConfig && finalAgentId) {
-        await updateSelectedAgent(
-          cleanedUrl,
-          cleanedToken,
-          finalAgentId,
-          probeData && probeData.agentId === finalAgentId ? cleanSessionOpts : undefined,
-        );
-        nextHealth.selectedAgentId = finalAgentId;
-        if (probeData && probeData.agentId === finalAgentId) {
-          nextHealth.agentSessionOptions = {
-            ...(nextHealth.agentSessionOptions ?? {}),
-            [finalAgentId]: cleanSessionOpts,
-          };
-        }
-      } else {
-        finalAgentId = nextHealth.selectedAgentId;
-        setSelectedAgentId(finalAgentId);
-      }
-
+      phase = "local";
+      await onSaved({ ...settings, bridgeUrl: cleanedUrl, token: cleanedToken }, nextHealth);
+      setSelectedAgentId(nextHealth.selectedAgentId);
       setLiveHealth(nextHealth);
-      const nextSettings: ExtensionSettings = {
-        ...settings,
-        bridgeUrl: cleanedUrl,
-        token: cleanedToken,
-      };
-      onSaved(nextSettings, nextHealth);
-      const optSummary = Object.entries(cleanSessionOpts)
-        .map(([k, v]) => `${k}=${v}`)
-        .join(", ");
-      setStatusMsg({
-        kind: "ok",
-        text: `连接成功（Bridge v${nextHealth.version} · Agent: ${finalAgentId}${optSummary ? ` · ${optSummary}` : ""}）`,
-      });
+      setStatusMsg({ kind: "ok", text: agentChanged
+        ? `已核对并保存。下次分析使用 ${activeAgent?.label ?? effectiveAgentId}。`
+        : `连接成功 · ${nextHealth.selectedAgentId}` });
     } catch (err) {
       if (err instanceof BridgeHttpError && err.status === 401) {
+        setConnectionOpen(true);
         setStatusMsg({ kind: "err", field: "token", text: "Token 验证失败。请从 ~/.issue-advisor/token 重新复制后再试。" });
       } else if (err instanceof BridgeHttpError && err.status === 403) {
         setStatusMsg({ kind: "err", text: "请求被 Bridge 安全校验拒绝（检查 Host/扩展 ID）" });
+      } else if (phase !== "connect") {
+        const message = phase === "update" ? "配置更新失败，请重试"
+          : phase === "verify" ? "配置已提交，暂时无法核对，请重试"
+          : "扩展未能保存本地设置，请重试";
+        setStatusMsg({ kind: "err", text: message + "。" + (err instanceof Error ? err.message : "") });
       } else {
         setStatusMsg({
           kind: "err",
@@ -178,82 +187,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
     } finally {
       setTesting(false);
+      setReviewing(false);
     }
   };
-
-  const activeAgent = liveHealth?.agents.find((a) => a.id === effectiveAgentId);
 
   return (
     <div className="main-scroll">
       <div className="section-header">
-        <button className="btn btn-xs" type="button" onClick={onBack}>
+        <button className="btn btn-xs" type="button" disabled={testing} onClick={onBack}>
           <IconArrowLeft size={12} /> 返回分析
         </button>
-        <span className="section-title">Bridge 与 ACP 设置</span>
+        <span className="section-title">分析设置</span>
       </div>
 
       <form className="card settings-form"
-        onChange={() => setStatusMsg(null)}
+        onChange={() => { setStatusMsg(null); setReviewing(false); }}
         onSubmit={(event) => {
           event.preventDefault();
           if (!testing) void handleTestAndSave();
         }}
       >
         <div className="field">
-          <label htmlFor="bridge-url">1. Bridge 地址</label>
-          <input
-            id="bridge-url"
-            aria-invalid={statusMsg?.field === "url" || undefined}
-            aria-describedby={statusMsg?.field === "url" ? "bridge-url-error" : "bridge-url-hint"}
-            readOnly={testing}
-            type="text"
-            value={bridgeUrl}
-            onChange={(e) => setBridgeUrl(e.target.value)}
-            placeholder="http://127.0.0.1:4319"
-          />
-          {statusMsg?.field === "url" ? (
-            <span id="bridge-url-error" className="field-hint" role="alert" style={{ color: "var(--danger-fg)" }}>
-              {statusMsg.text}
-            </span>
-          ) : (
-            <span id="bridge-url-hint" className="field-hint">仅允许连接本机 127.0.0.1</span>
-          )}
-        </div>
-
-        <div className="field">
-          <label htmlFor="bridge-token">2. 配对 Token</label>
-          <input
-            id="bridge-token"
-            aria-invalid={statusMsg?.field === "token" || undefined}
-            aria-describedby={statusMsg?.field === "token" ? "bridge-token-error" : "bridge-token-hint"}
-            readOnly={testing}
-            type="password"
-            value={token}
-            onChange={(e) => setToken(e.target.value)}
-            placeholder="粘贴终端打印或 ~/.issue-advisor/token 中的 Token"
-          />
-          {statusMsg?.field === "token" ? (
-            <span id="bridge-token-error" className="field-hint" role="alert" style={{ color: "var(--danger-fg)" }}>
-              {statusMsg.text}
-            </span>
-          ) : (
-            <span id="bridge-token-hint" className="field-hint">首次启动 Bridge 会在终端打印并保存到 ~/.issue-advisor/token</span>
-          )}
-        </div>
-
-        <div className="field">
-          <label htmlFor="agent-select">3. ACP Agent 预设</label>
+          <label htmlFor="agent-select">默认分析 Agent</label>
           <select
             id="agent-select"
             value={effectiveAgentId}
             onChange={(e) => {
               const nextId = e.target.value;
               setSelectedAgentId(nextId);
-              setProbeData(null);
             }}
-            disabled={!liveHealth}
+            disabled={!liveHealth || !paired || testing}
           >
-            {!liveHealth ? (
+            {!liveHealth || !paired ? (
               <option value="">请先测试连接获取本机 Agent 列表</option>
             ) : (
               liveHealth.agents.map((a) => (
@@ -264,7 +229,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               ))
             )}
           </select>
-          {activeAgent && (
+          {paired && activeAgent && (
             <span className="field-hint" style={{ display: "flex", alignItems: "center", gap: 4 }}>
               <IconShieldCheck size={12} />
               {activeAgent.readOnlyNote}
@@ -276,23 +241,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="acp-options-box">
             <div className="section-header" style={{ marginBottom: 4 }}>
               <span className="section-title">
-                4. ACP 运行参数（模型 / 速度 / 思考深度）
+                模型与运行参数
               </span>
               <button
                 type="button"
                 className="btn btn-xs"
-                disabled={probing}
-                onClick={() =>
+                disabled={probing || testing}
+                onClick={() => {
+                  setReviewing(false);
                   void loadAgentOptions(
                     settings.bridgeUrl,
                     settings.token,
                     effectiveAgentId,
                     draftSessionOptions,
                     true,
-                  )
-                }
+                  );
+                }}
               >
-                <IconSync size={11} /> {probing ? "探测中..." : "刷新参数"}
+                <IconSync size={11} /> {probing ? "读取中…" : probeError ? "重试探测" : "刷新参数"}
               </button>
             </div>
 
@@ -301,11 +267,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
 
             {probeError && (
-              <span className="field-hint" style={{ color: "var(--danger-fg)" }}>
-                探测参数失败：{probeError}
+              <span className="settings-error" role="alert">
+                无法读取 {activeAgent.label} 的运行参数。请重试探测或选择其他 Agent。<br />{probeError}
               </span>
             )}
 
+            {probeData && probeData.readOnlyModes.length === 0 && (
+              <span className="settings-error" role="alert">该 Agent 未提供只读模式，无法用于分析。请选择其他 Agent。</span>
+            )}
+            {missingChoice && (
+              <span id="acp-option-error" className="settings-error" role="alert">{missingChoice.name} 的原选项已不可用，请重新选择。</span>
+            )}
             {probeData && probeData.options.length === 0 && (
               <span className="field-hint">该 Agent 未暴露可调整的会话参数，将使用默认配置。</span>
             )}
@@ -319,6 +291,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <label htmlFor={`acp-opt-${opt.id}`}>{opt.name}</label>
                       <select
                         id={`acp-opt-${opt.id}`}
+                        disabled={testing}
+                        aria-invalid={missingChoice?.id === opt.id || undefined}
+                        aria-describedby={missingChoice?.id === opt.id ? "acp-option-error" : undefined}
                         value={currentSelected}
                         onChange={(e) =>
                           setDraftSessionOptions((prev) => ({
@@ -327,6 +302,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           }))
                         }
                       >
+                        {missingChoice?.id === opt.id && <option value={currentSelected} disabled>原选项已不可用</option>}
                         {opt.options.map((choice) => (
                           <option key={choice.value} value={choice.value}>
                             {choice.name}
@@ -345,14 +321,77 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         )}
 
+        <details className="settings-connection" open={connectionOpen} onToggle={event => setConnectionOpen(event.currentTarget.open)}>
+          <summary>Bridge 连接设置</summary>
+          <div className="settings-form">
+            <div className="field">
+              <label htmlFor="bridge-url">Bridge 地址</label>
+              <input
+                id="bridge-url"
+                aria-invalid={statusMsg?.field === "url" || undefined}
+                aria-describedby={statusMsg?.field === "url" ? "bridge-url-error" : "bridge-url-hint"}
+                readOnly={testing}
+                type="text"
+                value={bridgeUrl}
+                onChange={(e) => setBridgeUrl(e.target.value)}
+                placeholder="http://127.0.0.1:4319"
+              />
+              {statusMsg?.field === "url" ? (
+                <span id="bridge-url-error" className="field-hint" role="alert" style={{ color: "var(--danger-fg)" }}>
+                  {statusMsg.text}
+                </span>
+              ) : (
+                <span id="bridge-url-hint" className="field-hint">仅允许连接本机 127.0.0.1</span>
+              )}
+            </div>
+
+            <div className="field">
+              <label htmlFor="bridge-token">配对 Token</label>
+              <input
+                id="bridge-token"
+                aria-invalid={statusMsg?.field === "token" || undefined}
+                aria-describedby={statusMsg?.field === "token" ? "bridge-token-error" : "bridge-token-hint"}
+                readOnly={testing}
+                type="password"
+                value={token}
+                onChange={(e) => setToken(e.target.value)}
+                placeholder="粘贴终端打印或 ~/.issue-advisor/token 中的 Token"
+              />
+              {statusMsg?.field === "token" ? (
+                <span id="bridge-token-error" className="field-hint" role="alert" style={{ color: "var(--danger-fg)" }}>
+                  {statusMsg.text}
+                </span>
+              ) : (
+                <span id="bridge-token-hint" className="field-hint">首次启动 Bridge 会在终端打印并保存到 ~/.issue-advisor/token</span>
+              )}
+            </div>
+          </div>
+        </details>
+
+        {reviewing && agentChanged && (
+          <section className="settings-review" aria-label="待确认的设置" aria-live="polite">
+            <strong>确认下次分析使用的配置</strong>
+            <div>默认 Agent：{effectiveAgentId !== liveHealth?.selectedAgentId && (
+              <>{liveHealth?.agents.find(agent => agent.id === liveHealth.selectedAgentId)?.label ?? liveHealth?.selectedAgentId} → </>
+            )}{activeAgent?.label}</div>
+            {probeData?.options.map(option => {
+              const value = draftSessionOptions[option.id] ?? option.currentValue;
+              const previous = savedOptions[option.id] ?? option.currentValue;
+              const label = (id: string) => option.options.find(choice => choice.value === id)?.name ?? id;
+              return <div key={option.id}>{option.name}：{previous !== value && <>{label(previous)} → </>}{label(value)}</div>;
+            })}
+          </section>
+        )}
+
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <button
             className="btn btn-primary"
             type="submit"
-            disabled={testing}
+            disabled={testing || cannotApply}
           >
-            <IconSync size={12} /> {testing ? "测试中..." : "测试并保存"}
+            <IconCheck size={12} /> {testing ? "正在核对…" : reviewing ? "确认应用" : agentChanged ? "核对变更" : "测试并保存"}
           </button>
+          {reviewing && !testing && <button type="button" className="btn" onClick={() => setReviewing(false)}>继续编辑</button>}
         </div>
 
         {statusMsg && !statusMsg.field && (
@@ -373,46 +412,48 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       </form>
 
       {liveHealth && (
-        <div className="card settings-form">
-          <div className="section-title">本地仓库索引配置（只读展示）</div>
-          <div className="field-hint">
-            为防止浏览器侧修改本机命令与路径，请在本地编辑配置文件：
-          </div>
-          <div className="code-box">{liveHealth.configPath}</div>
+        <details className="card settings-connection">
+          <summary>本地仓库与 GitHub CLI</summary>
+          <div className="settings-form">
+            <div className="field-hint">
+              为防止浏览器侧修改本机命令与路径，请在本地编辑配置文件：
+            </div>
+            <div className="code-box">{liveHealth.configPath}</div>
 
-          <div className="field">
-            <label>GitHub CLI (gh) 状态</label>
-            <span className="field-hint">
-              {liveHealth.ghAvailable
-                ? "已登录（优先使用 gh 拉取完整 Issue 正文、评论及私有仓库）"
-                : "未检测到登录状态（将回退 GitHub REST API / 页面 DOM 提取）"}
-            </span>
-          </div>
-
-          <div className="field">
-            <label>扫描根目录 (scanRoots)</label>
-            {liveHealth.scanRoots.length === 0 ? (
+            <div className="field">
+              <label>GitHub CLI (gh) 状态</label>
               <span className="field-hint">
-                未配置扫描目录（默认会自动探测 ~/dev、~/repos、~/workspace、~/Projects 等常见目录，也可手动在 config.json 中添加，支持 ~ 路径）
+                {liveHealth.ghAvailable
+                  ? "已登录（优先使用 gh 拉取完整 Issue 正文、评论及私有仓库）"
+                  : "未检测到登录状态（将回退 GitHub REST API / 页面 DOM 提取）"}
               </span>
-            ) : (
-              <div className="code-box">{liveHealth.scanRoots.join("\n")}</div>
-            )}
-          </div>
+            </div>
 
-          <div className="field">
-            <label>手动仓库映射 (repoOverrides)</label>
-            {Object.keys(liveHealth.repoOverrides).length === 0 ? (
-              <span className="field-hint">暂无手动映射</span>
-            ) : (
-              <div className="code-box">
-                {Object.entries(liveHealth.repoOverrides)
-                  .map(([k, v]) => `${k} -> ${v}`)
-                  .join("\n")}
-              </div>
-            )}
+            <div className="field">
+              <label>扫描根目录 (scanRoots)</label>
+              {liveHealth.scanRoots.length === 0 ? (
+                <span className="field-hint">
+                  未配置扫描目录（默认会自动探测 ~/dev、~/repos、~/workspace、~/Projects 等常见目录，也可手动在 config.json 中添加，支持 ~ 路径）
+                </span>
+              ) : (
+                <div className="code-box">{liveHealth.scanRoots.join("\n")}</div>
+              )}
+            </div>
+
+            <div className="field">
+              <label>手动仓库映射 (repoOverrides)</label>
+              {Object.keys(liveHealth.repoOverrides).length === 0 ? (
+                <span className="field-hint">暂无手动映射</span>
+              ) : (
+                <div className="code-box">
+                  {Object.entries(liveHealth.repoOverrides)
+                    .map(([k, v]) => `${k} -> ${v}`)
+                    .join("\n")}
+                </div>
+              )}
+            </div>
           </div>
-        </div>
+        </details>
       )}
     </div>
   );

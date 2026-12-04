@@ -912,3 +912,19 @@ button.step-num.checked {
   align-items: center;
   gap: 6px;
 }
+
+.settings-connection summary {
+  cursor: pointer;
+  color: var(--fg-muted);
+  font-weight: 600;
+}
+.settings-connection[open] > .settings-form { margin-top: 10px; }
+.settings-review, .settings-error {
+  display: grid;
+  gap: 4px;
+  padding: 10px;
+  border-radius: var(--radius);
+  overflow-wrap: anywhere;
+}
+.settings-review { background: var(--accent-subtle); }
+.settings-error { color: var(--danger-fg); background: var(--danger-subtle); }

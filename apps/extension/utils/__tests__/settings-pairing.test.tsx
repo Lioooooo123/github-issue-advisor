@@ -35,3 +35,47 @@ it("keeps a rejected pairing draft editable and saves only after successful veri
     vi.unstubAllGlobals();
   }
 });
+
+it("requires confirmation and reports a mismatching Bridge readback without saving locally", async () => {
+  const health = {
+    ok: true, version: "1", selectedAgentId: "a", configPath: "", ghAvailable: false,
+    agents: ["a", "b"].map(id => ({ id, label: id.toUpperCase(), available: true,
+      readOnlyVerified: true, readOnlyNote: "", commandPreview: id })),
+    agentSessionOptions: {}, scanRoots: [], repoOverrides: {},
+  };
+  const writes = vi.fn();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (url.endsWith("/probe")) return Response.json({
+      agentId: JSON.parse(String(init.body)).agentId, options: [], readOnlyModes: ["plan"],
+    });
+    if (init.method === "PUT") writes();
+    return Response.json(health);
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const onSaved = vi.fn();
+  try {
+    await act(async () => root.render(<SettingsView health={health} settings={{
+      bridgeUrl: "http://127.0.0.1:4319", token: "test", preferredLocalPaths: {},
+    }} onBack={() => {}} onSaved={onSaved} />));
+    const agent = host.querySelector<HTMLSelectElement>("#agent-select")!;
+    await act(async () => {
+      agent.value = "b";
+      agent.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const submit = host.querySelector<HTMLButtonElement>("button[type=submit]")!;
+    await act(async () => submit.click());
+    expect(writes).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("确认应用");
+    await act(async () => submit.click());
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("不一致");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});

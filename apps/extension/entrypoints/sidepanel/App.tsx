@@ -1160,8 +1160,8 @@ export const App: React.FC = () => {
           settings={settings}
           health={health}
           onBack={() => setView("main")}
-          onSaved={(nextSettings, nextHealth) => {
-            void saveSettings(nextSettings);
+          onSaved={async (nextSettings, nextHealth) => {
+            await saveSettings(nextSettings);
             setSettings(nextSettings);
             setHealth(nextHealth);
             setConnState(
