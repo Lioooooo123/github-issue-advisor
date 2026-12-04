@@ -208,3 +208,61 @@ it.each([true, false])("reviews and clears a saved CLI model when model support 
     vi.unstubAllGlobals();
   }
 });
+
+it("keeps model drafts while comparing agents and applies only the reviewed choice", async () => {
+  const agents = ["codex", "claude"].map(id => ({ id, label: id, transport: "cli" as const,
+    available: true, readOnlyVerified: true, readOnlyNote: "", commandPreview: id }));
+  const health = { ok: true, version: "1", selectedAgentId: "codex", configPath: "", ghAvailable: true,
+    agents, agentSessionOptions: {} as Record<string, Record<string, string>>, scanRoots: [], repoOverrides: {} };
+  const writes: unknown[] = [];
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    const body = init.body && JSON.parse(String(init.body));
+    if (url.endsWith("/probe")) return Response.json({ agentId: body.agentId, options: [], readOnlyModes: [],
+      cliModelSuggestions: body.agentId === "codex" ? ["model-a"] : ["sonnet"] });
+    if (init.method === "PUT") {
+      writes.push(body);
+      health.selectedAgentId = body.selectedAgentId;
+      health.agentSessionOptions = { ...health.agentSessionOptions, [body.selectedAgentId]: body.agentSessionOptions };
+    }
+    return Response.json(health);
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<SettingsView health={{...health}} settings={{
+      bridgeUrl: "http://127.0.0.1:4319", token: "test", preferredLocalPaths: {},
+    }} onBack={() => {}} onSaved={() => {}} onHealthRead={() => {}} />));
+    const model = () => host.querySelector<HTMLSelectElement>("#cli-model")!;
+    const choose = (value: string) => act(async () => {
+      model().value = value;
+      model().dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const swap = (id: string) => act(async () => host.querySelector<HTMLInputElement>(`input[value="${id}"]`)!.click());
+    const submit = () => act(async () => host.querySelector<HTMLButtonElement>("button[type=submit]")!.click());
+    await choose("model-a");
+    await swap("claude");
+    await choose("sonnet");
+    await swap("codex");
+    expect(model().value).toBe("model-a");
+    expect(host.querySelector(".settings-current")?.textContent).toContain("model-a");
+    await swap("claude");
+    expect(model().value).toBe("sonnet");
+    await choose("");
+    await choose("sonnet");
+    await submit();
+    await act(async () => Array.from(host.querySelectorAll("button")).find(b => b.textContent === "继续编辑")!.click());
+    expect(document.activeElement).toBe(model());
+    await submit();
+    expect(writes).toEqual([]);
+    await submit();
+    expect(writes).toEqual([{ selectedAgentId: "claude", agentSessionOptions: { model: "sonnet" } }]);
+    await swap("codex");
+    expect(model().value).toBe("model-a");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});

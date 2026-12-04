@@ -62,6 +62,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     health?.agentSessionOptions?.[health.selectedAgentId] ?? {},
   );
 
+  const otherAgentDrafts = useRef(new Map<string, Record<string, string>>());
+  const lastEditedControl = useRef<HTMLElement | null>(null);
   const effectiveAgentId = selectedAgentId || liveHealth?.selectedAgentId || "";
 
   const probeSequence = useRef(0);
@@ -142,6 +144,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const cannotApply = agentChanged && (!activeAgent?.available || probing ||
     probeData?.agentId !== effectiveAgentId || (!directCli && !probeData?.readOnlyModes.length) || !!missingChoice || invalidModel || (unsupportedSavedModel && !!cliModel));
 
+  const pendingAgentName = activeAgent ? displayName(activeAgent.label) : effectiveAgentId;
+  const pendingSummary = directCli ? `${pendingAgentName} · ${cliModel || "CLI 默认"}` : pendingAgentName;
+
+  function selectAgent(id: string) {
+    const drafts = otherAgentDrafts.current;
+    if (!sameOptions(savedOptions, draftSessionOptions)) drafts.set(effectiveAgentId, draftSessionOptions);
+    const next = drafts.get(id) ?? liveHealth?.agentSessionOptions?.[id] ?? {};
+    drafts.delete(id);
+    setDraftSessionOptions(next);
+    setSelectedAgentId(id);
+  }
+
   const upToDate = !!liveHealth && !connectionFailed && paired && !agentChanged && !connectionOpen && statusMsg?.kind !== "err";
 
   const checkInstalls = async () => {
@@ -214,12 +228,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
       phase = "local";
       await onSaved({ ...settings, bridgeUrl: cleanedUrl, token: cleanedToken }, nextHealth);
+      if (!paired) otherAgentDrafts.current.clear();
       setConnectionOpen(false);
       setSelectedAgentId(nextHealth.selectedAgentId);
       setLiveHealth(nextHealth);
       setDraftSessionOptions(nextHealth.agentSessionOptions?.[nextHealth.selectedAgentId] ?? {});
       setStatusMsg({ kind: "ok", text: agentChanged
-        ? `已核对并保存。下次分析使用 ${activeAgent?.label ?? effectiveAgentId}。`
+        ? `已核对并保存。下次分析使用 ${pendingSummary}。`
         : `连接成功 · ${nextHealth.selectedAgentId}` });
     } catch (err) {
       if (phase === "connect" || phase === "verify" || (err instanceof BridgeHttpError && [401, 403].includes(err.status))) {
@@ -306,7 +321,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
         </header>
         <form id="advisor-settings" className="settings-stack"
-          onChange={() => { setStatusMsg(null); setReviewing(false); }}
+          onChange={event => {
+            if (event.target instanceof HTMLElement && event.target.matches('select, input[type="radio"]')) {
+              lastEditedControl.current = event.target;
+            }
+            setStatusMsg(null);
+            setReviewing(false);
+          }}
           onSubmit={event => { event.preventDefault(); void handleTestAndSave(); }}
         >
           {!liveHealth && connectionSection}
@@ -320,10 +341,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <label className="agent-tile" key={agent.id}>
                         <input type="radio" name="analysis-agent" value={agent.id}
                           checked={effectiveAgentId === agent.id}
-                          onChange={() => {
-                            setSelectedAgentId(agent.id);
-                            setDraftSessionOptions(liveHealth.agentSessionOptions?.[agent.id] ?? {});
-                          }}
+                          onChange={() => selectAgent(agent.id)}
                         />
                         <span className="agent-name">{displayName(agent.label)}</span>
                         <span className="agent-transport">{agent.transport === "cli" ? "CLI 直连" : "ACP 协议"}
@@ -574,8 +592,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         )}
         {!upToDate && <div className="settings-footer-row">
           {!reviewing && (
-            <div className="settings-current"><span>{liveHealth ? "当前默认" : "连接状态"}</span>
-              <strong>{currentAgent ? displayName(currentAgent.label) : liveHealth?.selectedAgentId || "等待连接 Bridge"}</strong>
+            <div className="settings-current" role="status">
+              <span>{agentChanged ? "待应用" : liveHealth ? "当前默认" : "连接状态"}</span>
+              <strong>{agentChanged ? pendingSummary : currentAgent ? displayName(currentAgent.label) : liveHealth?.selectedAgentId || "等待连接 Bridge"}</strong>
             </div>
           )}
           <button className="btn btn-primary settings-submit" type="submit" form="advisor-settings"
@@ -583,7 +602,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             {reviewing ? <IconCheck /> : <IconChevronRight />}
             {testing ? "正在核对…" : reviewing ? "确认应用" : agentChanged ? "核对变更" : "测试并保存"}
           </button>
-          {reviewing && <button type="button" className="btn" disabled={testing} onClick={() => setReviewing(false)}>继续编辑</button>}
+          {reviewing && <button type="button" className="btn" disabled={testing} onClick={event => {
+            setReviewing(false);
+            const fallback = event.currentTarget.closest(".settings-page")?.querySelector<HTMLInputElement>('input[name="analysis-agent"]:checked');
+            (lastEditedControl.current?.isConnected ? lastEditedControl.current : fallback)?.focus();
+          }}>继续编辑</button>}
         </div>}
       </footer>}
     </div>
