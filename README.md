@@ -4,7 +4,7 @@
 
 ## 核心特性
 
-- **BYOA（Bring Your Own Agent，纯 ACP 协议）**：基于标准 [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) 驱动你本机已安装的 Coding Agent（`opencode acp`、`devin acp`、`codex-acp`、`claude-agent-acp` 或自定义 ACP Agent），无需单独配置模型 API Key。
+- **BYOA（Bring Your Own Agent，纯 ACP 协议）**：基于标准 [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) 驱动你本机已安装的 Coding Agent（`opencode acp`、`devin acp`、`gemini --acp --approval-mode=plan`、`codex-acp`、`claude-agent-acp` 或自定义 ACP Agent），无需单独配置模型 API Key。
 - **只读代码感知 + 可验证代码行链接**：
   - 自动匹配本机已有 Git 仓库（支持 fork 的 `upstream` / `origin` 多 remote），未命中时支持体积提示 + 一键浅克隆，或降级为仅 Issue 模式；
   - 分析前用 `git grep` 返回候选文件、命中行号和原文。
@@ -42,7 +42,7 @@ flowchart LR
 ### 前置条件
 
 - Node.js `>= 20`、`pnpm >= 9`、`git`
-- 至少一个本机可用的 ACP Agent（例如 `opencode`、`devin`、`codex-acp`、`claude-agent-acp`）
+- 至少一个本机可用的 ACP Agent（例如 `opencode`、`devin`、`gemini`、`codex-acp`、`claude-agent-acp`）
 - 推荐安装并登录 [GitHub CLI (`gh`)](https://cli.github.com/)（用于完整拉取 Markdown 正文、近期评论及私有仓库 Issue）
 
 ### 1. 安装依赖并构建

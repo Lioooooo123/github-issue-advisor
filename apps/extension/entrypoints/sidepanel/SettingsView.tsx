@@ -12,6 +12,7 @@ import { IconArrowLeft, IconCheck, IconExternalLink, IconShieldCheck, IconSync }
 const agentDownloads = [
   { id: "opencode", label: "OpenCode CLI", url: "https://opencode.ai/docs/#cli" },
   { id: "devin", label: "Devin CLI", url: "https://devin.ai/cli" },
+  { id: "gemini", label: "Gemini CLI", url: "https://geminicli.com/docs/get-started/installation/" },
   { id: "codex-acp", label: "Codex ACP 适配器", url: "https://github.com/agentclientprotocol/codex-acp#readme" },
   { id: "claude-agent-acp", label: "Claude Agent ACP 适配器", url: "https://github.com/agentclientprotocol/claude-agent-acp#readme" },
 ];
@@ -258,7 +259,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
 
         <details className="settings-connection">
-          <summary>下载 ACP Agent</summary>
+          <summary>下载 ACP / CLI</summary>
           <div className="settings-form">
             <span className="field-hint">打开官方安装页，按本机系统安装 CLI 或适配器。</span>
             {agentDownloads.map(({ id, label, url }) => {

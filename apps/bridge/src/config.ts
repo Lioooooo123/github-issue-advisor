@@ -115,6 +115,15 @@ export function getBuiltinAgentSpecs(): AgentRuntimeSpec[] {
       readOnlyVerified: true,
       readOnlyNote: "已验证：切入 plan 模式 + 隔离快照",
     },
+    {
+      id: "gemini",
+      label: "Gemini CLI",
+      command: "gemini",
+      args: ["--acp", "--approval-mode=plan"],
+      readOnlyModeCandidates: ["plan"],
+      readOnlyVerified: false,
+      readOnlyNote: "启动后核对 Gemini CLI 的 plan 只读模式。",
+    },
   ];
 }
 
