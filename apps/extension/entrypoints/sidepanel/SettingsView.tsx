@@ -137,7 +137,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const cliModels = directCli && probeData?.agentId === effectiveAgentId ? probeData.cliModelSuggestions : undefined;
   const unsupportedSavedModel = directCli && probeData?.agentId === effectiveAgentId && cliModels === undefined && !!savedOptions.model;
   const cliModel = draftSessionOptions.model ?? "";
-  const invalidModel = cliModels !== undefined && !!cliModel && !isCliModelId(cliModel);
+  const unlistedDraft = !!cliModels && !!cliModel && cliModel !== savedOptions.model && !cliModels.includes(cliModel);
+  const invalidModel = !!cliModels && !!cliModel && (!isCliModelId(cliModel) || unlistedDraft);
   const cannotApply = agentChanged && (!activeAgent?.available || probing ||
     probeData?.agentId !== effectiveAgentId || (!directCli && !probeData?.readOnlyModes.length) || !!missingChoice || invalidModel || (unsupportedSavedModel && !!cliModel));
 
@@ -391,24 +392,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {cliModels && (
                     <div className="field">
                       <label htmlFor="cli-model">分析模型</label>
-                      <input id="cli-model" type="text" list="cli-model-list" autoComplete="off" spellCheck={false}
-                        value={cliModel} placeholder="CLI 默认" readOnly={testing}
-                        aria-invalid={invalidModel || undefined} aria-describedby="cli-model-hint"
+                      <select id="cli-model" value={cliModel} disabled={testing}
+                        aria-invalid={invalidModel || undefined}
+                        aria-describedby={invalidModel || !cliModels.length ? "cli-model-hint" : undefined}
                         onChange={event => {
-                          const value = event.currentTarget.value.trim();
+                          const value = event.currentTarget.value;
                           setDraftSessionOptions(previous => {
                             const next = { ...previous };
                             if (value) next.model = value;
                             else delete next.model;
                             return next;
                           });
-                        }} />
-                      <datalist id="cli-model-list">{cliModels.map(id => <option key={id} value={id} />)}</datalist>
-                      <span id="cli-model-hint" className={invalidModel ? "settings-error" : "field-hint"}>
-                        {invalidModel ? "请填写有效的模型 ID，或清空以恢复默认。"
-                          : cliModels.length ? "可从列表选择，也可输入账户支持的模型 ID。留空使用 CLI 默认模型。"
-                          : "输入账户支持的模型 ID。留空使用 CLI 默认模型。"}
-                      </span>
+                        }}>
+                        <option value="">CLI 默认</option>
+                        {savedOptions.model && !cliModels.includes(savedOptions.model) && (
+                          <option value={savedOptions.model} disabled={!isCliModelId(savedOptions.model)}>
+                            {savedOptions.model}（已保存）
+                          </option>
+                        )}
+                        {unlistedDraft && <option value={cliModel} disabled>{cliModel}（已移出列表）</option>}
+                        {cliModels.map(id => <option key={id} value={id}>{id}</option>)}
+                      </select>
+                      {invalidModel ? (
+                        <span id="cli-model-hint" className="settings-error">请重新选择模型，或选择「CLI 默认」。</span>
+                      ) : !cliModels.length && (
+                        <span id="cli-model-hint" className="field-hint">当前 CLI 未提供模型列表。</span>
+                      )}
                     </div>
                   )}
                   {unsupportedSavedModel && (

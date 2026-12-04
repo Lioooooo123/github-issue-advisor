@@ -178,15 +178,18 @@ it.each([true, false])("reviews and clears a saved CLI model when model support 
       bridgeUrl: "http://127.0.0.1:4319", token: "test", preferredLocalPaths: {},
     }} onHealthRead={() => {}} onBack={() => {}} onSaved={onSaved} />));
     if (supportsModel) {
-      const input = host.querySelector<HTMLInputElement>("#cli-model")!;
-      expect(input?.value).toBe("old-model");
-      const edit = async (value: string) => act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
-        input.dispatchEvent(new Event("input", { bubbles: true }));
+      const select = host.querySelector<HTMLSelectElement>("select#cli-model");
+      expect(select?.value).toBe("old-model");
+      expect(Array.from(select!.options, option => option.value)).toEqual(["", "old-model", "new-model"]);
+      const choose = async (value: string) => act(async () => {
+        select!.value = value;
+        select!.dispatchEvent(new Event("change", { bubbles: true }));
       });
-      await edit("--help");
-      expect(host.querySelector<HTMLButtonElement>("button[type=submit]")?.disabled).toBe(true);
-      await edit("");
+      await choose("new-model");
+      await act(async () => host.querySelector<HTMLButtonElement>("button[type=submit]")!.click());
+      expect(host.querySelector(".settings-review")?.textContent).toContain("old-model → new-model");
+      expect(writes).toEqual([]);
+      await choose("");
     } else {
       const reset = Array.from(host.querySelectorAll("button")).find(node => node.textContent === "恢复 CLI 默认");
       expect(reset).toBeDefined();

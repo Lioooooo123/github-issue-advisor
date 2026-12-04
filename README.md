@@ -4,7 +4,7 @@
 
 ## 核心特性
 
-- **两种 Agent 接入方式**。ACP 支持 OpenCode、Devin、Gemini 和 Codex / Claude 适配器，也支持本地配置的自定义 ACP Agent。CLI 直连支持 [Codex CLI](https://developers.openai.com/codex/cli/) 和 [Claude Code](https://code.claude.com/docs/en/setup)。在终端用 `codex login` 或 `claude auth login` 登录，再到设置的「CLI 直连」分组选择对应工具并保存。Bridge 通过标准输入向 `codex exec` 或 `claude -p` 传递 Issue 和预检索片段。两种 CLI 都可在「分析设置 → CLI 模型」选择或直接填写模型 ID，留空恢复 CLI 默认。配置按 Agent 分别保存，从下次分析生效。Codex 以临时会话运行，跳过用户配置并将工具文件访问限定在只读空目录。
+- **两种 Agent 接入方式**。ACP 支持 OpenCode、Devin、Gemini 和 Codex / Claude 适配器，也支持本地配置的自定义 ACP Agent。CLI 直连支持 [Codex CLI](https://developers.openai.com/codex/cli/) 和 [Claude Code](https://code.claude.com/docs/en/setup)。在终端用 `codex login` 或 `claude auth login` 登录，再到设置的「CLI 直连」分组选择对应工具并保存。Bridge 通过标准输入向 `codex exec` 或 `claude -p` 传递 Issue 和预检索片段。两种 CLI 都可在「分析设置 → CLI 模型」从下拉列表选择模型，选择「CLI 默认」即可恢复默认设置。配置按 Agent 分别保存，从下次分析生效。Codex 以临时会话运行，跳过用户配置并将工具文件访问限定在只读空目录。
 - **只读代码感知 + 可验证代码行链接**：
   - 自动匹配本机已有 Git 仓库（支持 fork 的 `upstream` / `origin` 多 remote），未命中时支持体积提示 + 一键浅克隆，或降级为仅 Issue 模式；
   - 分析前用 `git grep` 返回候选文件、命中行号和原文。

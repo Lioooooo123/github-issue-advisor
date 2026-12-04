@@ -10,7 +10,7 @@ const execFileAsync = promisify(execFile);
 export function cliOptionsError(options: Record<string, string> = {}): string | undefined {
   if (Object.keys(options).some(key => key !== "model")) return "CLI 直连仅支持设置模型。";
   const model = options.model?.trim();
-  if (model && !isCliModelId(model)) return "模型 ID 格式无效，请填写 CLI 接受的模型名称或清空以恢复默认。";
+  if (model && !isCliModelId(model)) return "模型 ID 格式无效，请在分析设置中选择模型或「CLI 默认」。";
 }
 
 async function bundledCodexModels(command: string, cwd: string): Promise<string[]> {
@@ -127,7 +127,7 @@ export async function runCliAnalysis(params: RunPromptParams): Promise<RunPrompt
           return reject(new AnalysisError("agent_auth_required", `${spec.label} 登录不可用。`, `请在终端运行 ${login}，然后重试。`));
         }
         if (model && /model_not_found|unknown model|invalid model|(?:unknown|unexpected|unrecognized) (?:argument|option)[^\n]*--model|model[^\n]*(?:not (?:found|supported|available)|unavailable|does not exist)/i.test(diagnostic)) {
-          return reject(new AnalysisError("agent_model_unavailable", `当前 CLI 账户无法使用模型 ${model}。`, "请在分析设置中选择其他模型，或清空模型以恢复 CLI 默认。"));
+          return reject(new AnalysisError("agent_model_unavailable", `当前 CLI 账户无法使用模型 ${model}。`, "请在分析设置中选择其他模型，或选择「CLI 默认」。"));
         }
         reject(new AnalysisError("internal_error", `${spec.label} 执行失败。请检查终端中的 ${spec.command}，并在设置中重新检测。`));
       });
