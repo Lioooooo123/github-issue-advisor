@@ -236,6 +236,7 @@ export type AnalyzeSseEvent =
       acpSessionId: string | null;
       agentId: string;
       elapsedMs: number;
+      supplement?: string | null;
     }
   | {
       type: "error";

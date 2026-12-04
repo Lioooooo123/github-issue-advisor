@@ -58,7 +58,7 @@ pnpm dev:bridge
 
 首次启动会自动：
 - 生成 32 字节随机配对 Token 并保存到 `~/.issue-advisor/token`（权限 `0600`，可用 `cat ~/.issue-advisor/token` 查看）；
-- 生成配置文件 `~/.issue-advisor/config.json` 并自动探测本机可用的 ACP Agent 与常见代码目录。
+- 生成配置文件 `~/.issue-advisor/config.json` 并自动探测本机可用的 ACP Agent 与常见代码目录（`~/dev`、`~/repos`、`~/workspace`、`~/Projects`、`~/code`、`~/Developer`、`~/Documents/GitHub` 等，配置中支持 `~` 路径展开）。
 
 ### 3. 在 Chrome 加载扩展并配对
 

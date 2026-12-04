@@ -59,4 +59,43 @@ describe("extractIssueFromDocument", () => {
     expect(truncated?.truncated).toBe(true);
     expect(truncated?.body).toContain("已截断");
   });
+
+  it("extracts visible issue comments in DOM fallback while ignoring hidden previews", () => {
+    document.body.innerHTML = `
+      <main>
+        <div data-testid="issue-header">
+          <h1><span data-testid="issue-title">Crash on startup</span></h1>
+        </div>
+        <div data-testid="issue-body">
+          <div class="markdown-body"><p>Main issue body</p></div>
+        </div>
+        <div class="react-issue-comment">
+          <div data-testid="comment-viewer-outer-box-IC_kwDODqUnoM8AAAABsncApQ">
+            <div data-testid="comment-header">
+              <a data-testid="avatar-link" href="/alice">alice</a>
+            </div>
+            <div class="markdown-body">
+              <div class="markdown-body safe-html-box"><p>Reproduced on macOS 15 with Node 22.</p><button>Copy</button></div>
+            </div>
+          </div>
+        </div>
+        <div data-testid="issue-comment">
+          <a class="author" href="/bob">bob</a>
+          <form hidden><div class="markdown-body">Hidden edit preview</div></form>
+          <div class="markdown-body"><p>Same here, stack points to config.ts.</p></div>
+        </div>
+      </main>
+    `;
+
+    const extracted = extractIssueFromDocument(document);
+    expect(extracted?.comments).toHaveLength(2);
+    expect(extracted?.comments[0]).toEqual({
+      author: "alice",
+      body: "Reproduced on macOS 15 with Node 22.",
+    });
+    expect(extracted?.comments[1]).toEqual({
+      author: "bob",
+      body: "Same here, stack points to config.ts.",
+    });
+  });
 });

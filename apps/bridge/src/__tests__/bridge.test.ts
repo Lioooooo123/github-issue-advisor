@@ -8,7 +8,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { agent, methods, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
 import { FIXED_EXTENSION_ID, type IssueSnapshot } from "@issue-advisor/shared";
 import { decideReadOnlyPermission } from "../acp-client.js";
-import type { BridgeConfigFile } from "../config.js";
+import {
+  detectExistingDefaultRoots,
+  expandHomePath,
+  loadOrCreateConfig,
+  type BridgeConfigFile,
+} from "../config.js";
 import { runPresearch } from "../presearch.js";
 import {
   RepoResolver,
@@ -343,6 +348,42 @@ describe("Bridge unit tests", () => {
     expect(res.candidates[0]?.path).toBe("src/auth/session.ts");
     expect(res.topLevelEntries).toContain("README.md");
     expect(res.readmeExcerpt).toContain("Sample Auth App");
+  });
+
+  it("detects ~/dev, ~/repos, ~/Developer, ~/Documents/GitHub and expands ~ in config paths", async () => {
+    const fakeHome = path.join(tmpRoot, "fake-home");
+    await fs.mkdir(path.join(fakeHome, "dev"), { recursive: true });
+    await fs.mkdir(path.join(fakeHome, "repos"), { recursive: true });
+    await fs.mkdir(path.join(fakeHome, "Developer"), { recursive: true });
+    await fs.mkdir(path.join(fakeHome, "Documents", "GitHub"), { recursive: true });
+
+    const detected = await detectExistingDefaultRoots(fakeHome);
+    expect(detected).toContain(path.join(fakeHome, "dev"));
+    expect(detected).toContain(path.join(fakeHome, "repos"));
+    expect(detected).toContain(path.join(fakeHome, "Developer"));
+    expect(detected).toContain(path.join(fakeHome, "Documents", "GitHub"));
+
+    expect(expandHomePath("~/dev", fakeHome)).toBe(path.join(fakeHome, "dev"));
+    expect(expandHomePath("~", fakeHome)).toBe(fakeHome);
+    expect(expandHomePath("/opt/repos", fakeHome)).toBe("/opt/repos");
+
+    // Verify loadOrCreateConfig expands `~` in persisted scanRoots and repoOverrides
+    const advisorHome = process.env.ISSUE_ADVISOR_HOME!;
+    await fs.mkdir(advisorHome, { recursive: true });
+    await fs.writeFile(
+      path.join(advisorHome, "config.json"),
+      JSON.stringify({
+        port: 4319,
+        selectedAgentId: "devin",
+        scanRoots: ["~/dev"],
+        repoOverrides: { "acme/sample-app": "~/dev/sample-app" },
+      }),
+    );
+    const loaded = await loadOrCreateConfig();
+    expect(loaded.scanRoots).toEqual([path.join(os.homedir(), "dev")]);
+    expect(loaded.repoOverrides["acme/sample-app"]).toBe(
+      path.join(os.homedir(), "dev/sample-app"),
+    );
   });
 });
 
@@ -782,5 +823,241 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
     expect(cloneAborted).toBe(false);
     expect(cloneCompleted).toBe(true);
     expect(events.some((e) => e.event === "done")).toBe(true);
+  });
+
+  it("normalizes tool_activity relative paths, ignores root dir & empty updates, falls back to allAssistantText, and preserves supplement on result SSE", async () => {
+    const workspaceDir = path.join(tmpRoot, "workspace-telemetry");
+    const repoDir = path.join(workspaceDir, "sample-app");
+    await createSampleGitRepo(repoDir);
+
+    let lastCwd = "";
+    let promptCount = 0;
+
+    const telemetryAgent = agent({ name: "telemetry-agent" })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: PROTOCOL_VERSION,
+        agentCapabilities: {},
+      }))
+      .onRequest(methods.agent.session.new, ({ params }) => {
+        lastCwd = params.cwd;
+        return {
+          sessionId: "sess-telemetry",
+          configOptions: [
+            {
+              id: "mode",
+              name: "Mode",
+              category: "mode",
+              type: "select",
+              currentValue: "ask",
+              options: [{ value: "ask", name: "Ask" }],
+            },
+          ],
+        };
+      })
+      .onRequest(methods.agent.session.prompt, async ({ params, client: clientCtx }) => {
+        promptCount++;
+        // 1. Search pointing to snapshot root directory itself (must NOT increment filesReadCount)
+        await clientCtx.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-search",
+            title: "Search for SessionNotFoundError",
+            kind: "search",
+            locations: [{ path: lastCwd }],
+          },
+        });
+        // 2. Read real file inside snapshot
+        await clientCtx.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-read",
+            title: "Read file",
+            kind: "read",
+            locations: [{ path: path.join(lastCwd, "src/auth/session.ts"), line: 1 }],
+          },
+        });
+        // 3. Bare tool_call_update without title or locations (must be suppressed, not emit "查阅代码")
+        await clientCtx.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-read",
+            status: "completed",
+          },
+        });
+        // 4. Emit valid JSON, then a stray tool_call + closing prose so textAfterLastTool fails JSON parse
+        //    but allAssistantText still holds the valid JSON (must succeed without repair turn!)
+        const payload = JSON.stringify({
+          summary: promptCount === 1 ? "首轮分析摘要" : "补充后分析摘要",
+          referencedFiles: [{ path: "src/auth/session.ts", note: "session store" }],
+          steps: [
+            {
+              id: "step-1",
+              text: promptCount === 1 ? "检查 getSession" : "改用 Redis 存储 Session",
+              codeRefs: [{ path: "src/auth/session.ts", line: 4 }],
+              ...(promptCount > 1 ? { change: "modified", reason: "多副本部署" } : {}),
+            },
+          ],
+          removedSteps: [],
+          openQuestions: [],
+          changeNote: promptCount > 1 ? "切换至多副本方案" : null,
+        });
+        await clientCtx.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "```json\n" + payload + "\n```" },
+          },
+        });
+        await clientCtx.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-final-think",
+            title: "Finalize",
+            kind: "think",
+          },
+        });
+        await clientCtx.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "以上为最终建议。" },
+          },
+        });
+        return { stopReason: "end_turn" };
+      });
+
+    const token = "e".repeat(64);
+    handle = await startBridgeServer({
+      port: 0,
+      token,
+      config: {
+        port: 0,
+        selectedAgentId: "devin",
+        scanRoots: [workspaceDir],
+        repoOverrides: {},
+        customAgents: {},
+        initialTimeoutMs: 10_000,
+        followUpTimeoutMs: 10_000,
+      },
+      transportFactory: () => ({ target: telemetryAgent }),
+    });
+
+    const baseUrl = `http://127.0.0.1:${handle.port}`;
+    const headers = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+      Origin: `chrome-extension://${FIXED_EXTENSION_ID}`,
+    };
+
+    const issueSnapshot = makeIssue(77);
+    const r1 = await fetch(`${baseUrl}/api/analyze`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ issueSnapshot }),
+    });
+    const ev1 = await parseSseEvents(r1);
+
+    // Must not have triggered repair turn (promptCount === 1)
+    expect(promptCount).toBe(1);
+
+    const activities = ev1
+      .filter((e) => e.event === "tool_activity")
+      .map((e) => e.data as { title: string; filePath?: string; filesReadCount: number });
+    // Bare tool_call_update ("查阅代码") must NOT appear
+    expect(activities.some((a) => a.title === "查阅代码")).toBe(false);
+    // Read file activity must have normalized relative path and filesReadCount === 1 (root dir ignored)
+    const readAct = activities.find((a) => a.filePath === "src/auth/session.ts");
+    expect(readAct).toBeTruthy();
+    expect(readAct?.filesReadCount).toBe(1);
+    expect(activities.every((a) => !a.filePath || !path.isAbsolute(a.filePath))).toBe(true);
+
+    const res1 = ev1.find((e) => e.event === "result")?.data as {
+      supplement?: string | null;
+      result: unknown;
+    };
+    expect(res1.supplement).toBeNull();
+
+    // Follow-up run must echo supplement on the `result` SSE event
+    const r2 = await fetch(`${baseUrl}/api/analyze`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        issueSnapshot,
+        supplement: "仅多副本复现",
+        previousSupplements: [],
+        previousResult: res1.result,
+      }),
+    });
+    const ev2 = await parseSseEvents(r2);
+    const res2 = ev2.find((e) => e.event === "result")?.data as { supplement?: string | null };
+    expect(res2.supplement).toBe("仅多副本复现");
+  });
+
+  it("returns actionable hint when ACP agent fails with quota/usage limit error", async () => {
+    const workspaceDir = path.join(tmpRoot, "workspace-quota");
+    const repoDir = path.join(workspaceDir, "sample-app");
+    await createSampleGitRepo(repoDir);
+
+    const quotaAgent = agent({ name: "quota-agent" })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: PROTOCOL_VERSION,
+        agentCapabilities: {},
+      }))
+      .onRequest(methods.agent.session.new, () => ({
+        sessionId: "sess-quota",
+        configOptions: [
+          {
+            id: "mode",
+            name: "Mode",
+            category: "mode",
+            type: "select",
+            currentValue: "plan",
+            options: [{ value: "plan", name: "Plan" }],
+          },
+        ],
+      }))
+      .onRequest(methods.agent.session.prompt, () => {
+        throw new Error(
+          "Internal error: Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.",
+        );
+      });
+
+    const token = "f".repeat(64);
+    handle = await startBridgeServer({
+      port: 0,
+      token,
+      config: {
+        port: 0,
+        selectedAgentId: "opencode",
+        scanRoots: [workspaceDir],
+        repoOverrides: {},
+        customAgents: {},
+        initialTimeoutMs: 10_000,
+        followUpTimeoutMs: 10_000,
+      },
+      transportFactory: () => ({ target: quotaAgent }),
+    });
+
+    const resp = await fetch(`http://127.0.0.1:${handle.port}/api/analyze`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        Origin: `chrome-extension://${FIXED_EXTENSION_ID}`,
+      },
+      body: JSON.stringify({ issueSnapshot: makeIssue(88) }),
+    });
+    const events = await parseSseEvents(resp);
+    const errEv = events.find((e) => e.event === "error")?.data as {
+      code: string;
+      message: string;
+      hint?: string;
+    };
+    expect(errEv?.code).toBe("agent_auth_required");
+    expect(errEv?.hint).toContain("切换");
   });
 });

@@ -79,6 +79,29 @@ export default defineBackground(() => {
         url: changeInfo.url,
         issueKey: parsed?.key ?? null,
         isActive: Boolean(tab.active),
+        fromTabSwitch: false,
+      })
+      .catch(() => {});
+  });
+
+  // Notify Side Panel when the user switches tabs to another GitHub Issue page
+  chrome.tabs.onActivated.addListener(({ tabId }) => {
+    chrome.tabs
+      .get(tabId)
+      .then((tab) => {
+        if (!tab.url || !tab.url.startsWith("https://github.com/")) return;
+        const parsed = parseGitHubIssueUrl(tab.url);
+        if (!parsed) return;
+        chrome.runtime
+          .sendMessage({
+            type: "TAB_ISSUE_NAVIGATED",
+            tabId,
+            url: tab.url,
+            issueKey: parsed.key,
+            isActive: true,
+            fromTabSwitch: true,
+          })
+          .catch(() => {});
       })
       .catch(() => {});
   });

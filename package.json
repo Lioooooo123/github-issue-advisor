@@ -10,8 +10,8 @@
     "build:bridge": "pnpm --filter @issue-advisor/bridge build",
     "build:ext": "pnpm --filter @issue-advisor/extension build",
     "build": "pnpm build:shared && pnpm build:bridge && pnpm build:ext",
-    "test": "pnpm -r test",
-    "typecheck": "pnpm -r typecheck"
+    "test": "pnpm build:shared && pnpm --filter @issue-advisor/extension exec wxt prepare && pnpm -r test",
+    "typecheck": "pnpm build:shared && pnpm -r typecheck"
   },
   "devDependencies": {
     "typescript": "^5.8.3",

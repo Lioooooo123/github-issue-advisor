@@ -38,6 +38,7 @@ import { verifyAndEnrichResult } from "./verify.js";
 
 const BRIDGE_VERSION = "0.1.0";
 const RUN_TTL_MS = 30 * 60 * 1000;
+const SSE_HEARTBEAT_MS = 15_000;
 
 const IssueRequestSchema = z.object({
   owner: z.string().regex(REPO_SLUG_REGEX),
@@ -139,6 +140,21 @@ function writeSseEvent(res: ServerResponse, event: AnalyzeSseEvent): void {
   res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
 }
 
+function startSseHeartbeat(res: ServerResponse): () => void {
+  const timer = setInterval(() => {
+    if (res.writableEnded || res.destroyed) {
+      clearInterval(timer);
+      return;
+    }
+    res.write(": keepalive\n\n");
+  }, SSE_HEARTBEAT_MS);
+  timer.unref();
+  const stop = () => clearInterval(timer);
+  res.once("close", stop);
+  res.once("finish", stop);
+  return stop;
+}
+
 function assertNotAborted(signal: AbortSignal): void {
   if (signal.aborted) {
     throw new BridgeAcpError("analysis_cancelled", "分析已取消");
@@ -200,9 +216,11 @@ export async function startBridgeServer(
     res.setHeader("Cache-Control", "no-cache");
     res.setHeader("Connection", "keep-alive");
 
+    const stopHeartbeat = startSseHeartbeat(res);
     run.subscribers.add(res);
     // M1: Use res.on("close") rather than req.on("close") to detect actual client disconnect
     res.on("close", () => {
+      stopHeartbeat();
       run.subscribers.delete(res);
     });
   };
@@ -371,7 +389,9 @@ export async function startBridgeServer(
         res.setHeader("Connection", "keep-alive");
 
         // M1: Abort clone ONLY when response socket closes before completion (NOT req.on("close"))
+        const stopCloneHeartbeat = startSseHeartbeat(res);
         res.on("close", () => {
+          stopCloneHeartbeat();
           if (!res.writableEnded) ac.abort();
         });
 
@@ -644,15 +664,6 @@ export async function startBridgeServer(
               ? config.followUpTimeoutMs
               : config.initialTimeoutMs;
 
-            broadcast(run, {
-              type: "status",
-              stage: "analyzing",
-              message:
-                repoContext.mode === "issue_only"
-                  ? "正在分析 Issue 内容..."
-                  : "Agent 正在只读查阅代码并生成处理建议...",
-            });
-
             const acpOut = await acpPool.runAnalysisPrompt({
               spec,
               issueKey: issue.key,
@@ -662,6 +673,24 @@ export async function startBridgeServer(
               allowUnverifiedReadOnly: reqData.allowUnverifiedReadOnly,
               signal,
               callbacks: {
+                onSessionReady: (mode) => {
+                  const modeHint = mode ? `（只读模式：${mode}）` : "";
+                  broadcast(run, {
+                    type: "status",
+                    stage: "analyzing",
+                    message:
+                      repoContext.mode === "issue_only"
+                        ? `正在分析 Issue 内容${modeHint}...`
+                        : `Agent 正在只读查阅代码${modeHint}...`,
+                  });
+                },
+                onPhaseChange: (message) => {
+                  broadcast(run, {
+                    type: "status",
+                    stage: "analyzing",
+                    message,
+                  });
+                },
                 onToolActivity: (activity) => {
                   broadcast(run, {
                     type: "tool_activity",
@@ -732,6 +761,7 @@ export async function startBridgeServer(
               acpSessionId: acpOut.acpSessionId,
               agentId: spec.id,
               elapsedMs,
+              supplement: reqData.supplement,
             });
           } catch (err) {
             const bridgeErr =

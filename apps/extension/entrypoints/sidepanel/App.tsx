@@ -129,9 +129,11 @@ export const App: React.FC = () => {
 
   const [activeTabId, setActiveTabId] = useState<number | null>(null);
   const [activeUrl, setActiveUrl] = useState<string>("");
-  const [navSwitchPrompt, setNavSwitchPrompt] = useState<{ url: string; issueKey: string } | null>(
-    null,
-  );
+  const [navSwitchPrompt, setNavSwitchPrompt] = useState<{
+    url: string;
+    issueKey: string;
+    tabId?: number;
+  } | null>(null);
 
   const [session, setSession] = useState<IssueSession | null>(null);
   const [viewingVersionIdx, setViewingVersionIdx] = useState<number>(-1);
@@ -191,6 +193,30 @@ export const App: React.FC = () => {
       activeStreamAbortRef.current?.abort();
     };
   }, []);
+
+  // Close open popovers on outside click or Escape
+  useEffect(() => {
+    if (!versionMenuOpen && !moreMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest(".menu-wrap")) {
+        setVersionMenuOpen(false);
+        setMoreMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setVersionMenuOpen(false);
+        setMoreMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [moreMenuOpen, versionMenuOpen]);
 
   const checkBridge = useCallback(async (cfg: ExtensionSettings): Promise<BridgeHealth | null> => {
     setConnState("checking");
@@ -320,6 +346,8 @@ export const App: React.FC = () => {
             }
             if (!snapshot) return;
 
+            const resolvedSupplement =
+              event.supplement !== undefined ? event.supplement : params.supplement;
             const merged = mergeRunResultIntoSession(latestStored ?? params.existingSession, {
               runId: event.runId,
               issueSnapshot: snapshot,
@@ -327,7 +355,7 @@ export const App: React.FC = () => {
               repoContext: event.repoContext,
               acpSessionId: event.acpSessionId,
               agentId: event.agentId,
-              supplement: params.supplement,
+              supplement: resolvedSupplement,
             });
             if (merged.changed) {
               await saveIssueSession(merged.session);
@@ -340,7 +368,7 @@ export const App: React.FC = () => {
               setSession(merged.session);
               setViewingVersionIdx(merged.session.versions.length - 1);
               setProgress(null);
-              if (params.supplement) setSupplementText("");
+              if (resolvedSupplement) setSupplementText("");
             }
           })();
         } else if (event.type === "error") {
@@ -680,10 +708,12 @@ export const App: React.FC = () => {
       }
 
       if (m.type === "TAB_ISSUE_NAVIGATED" && typeof m.url === "string" && m.isActive) {
-        if (activeTabId !== null && m.tabId !== activeTabId) return;
+        const fromTabSwitch = Boolean(m.fromTabSwitch);
+        const targetTabId = typeof m.tabId === "number" ? m.tabId : undefined;
+        if (!fromTabSwitch && activeTabId !== null && targetTabId !== activeTabId) return;
         const nextParsed = parseGitHubIssueUrl(m.url);
         if (nextParsed && nextParsed.key !== currentIssueKeyRef.current) {
-          setNavSwitchPrompt({ url: m.url, issueKey: nextParsed.key });
+          setNavSwitchPrompt({ url: m.url, issueKey: nextParsed.key, tabId: targetTabId });
         }
       }
     };
@@ -909,6 +939,9 @@ export const App: React.FC = () => {
             onClick={() => {
               if (!settings) return;
               const target = navSwitchPrompt.url;
+              if (navSwitchPrompt.tabId !== undefined) {
+                setActiveTabId(navSwitchPrompt.tabId);
+              }
               setNavSwitchPrompt(null);
               void loadOrRecoverIssue(target, settings, health);
             }}
@@ -1047,6 +1080,9 @@ export const App: React.FC = () => {
             setConnState(
               nextHealth ? "connected" : nextSettings.token ? "unreachable" : "unpaired",
             );
+            if (nextHealth && (!health || !repoInfo) && activeUrl && parseGitHubIssueUrl(activeUrl)) {
+              void loadOrRecoverIssue(activeUrl, nextSettings, nextHealth);
+            }
           }}
         />
       ) : (
@@ -1154,7 +1190,7 @@ export const App: React.FC = () => {
                   {uiError.code === "repo_needs_clone"
                     ? "本机未找到该仓库"
                     : uiError.code === "agent_auth_required"
-                      ? "ACP Agent 尚未登录"
+                      ? "ACP Agent 鉴权或额度受限"
                       : uiError.code === "readonly_unverified"
                         ? "无法核对该 Agent 的只读模式"
                         : uiError.code === "json_repair_failed"

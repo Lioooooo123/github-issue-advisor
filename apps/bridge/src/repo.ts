@@ -9,6 +9,7 @@ import {
   type RepoResolveResponse,
 } from "@issue-advisor/shared";
 import {
+  expandHomePath,
   getEmptyCwdDir,
   getReposCacheDir,
   getSnapshotsDir,
@@ -172,7 +173,7 @@ export class RepoResolver {
 
     for (const root of roots) {
       if (!root) continue;
-      await walk(root, 0);
+      await walk(expandHomePath(root), 0);
     }
 
     this.index = nextIndex;
@@ -216,7 +217,7 @@ export class RepoResolver {
     for (const [overrideSlug, overridePath] of Object.entries(config.repoOverrides ?? {})) {
       if (overrideSlug.toLowerCase() === slug) {
         try {
-          const real = await fs.realpath(overridePath);
+          const real = await fs.realpath(expandHomePath(overridePath));
           const stat = await fs.stat(real);
           if (stat.isDirectory()) {
             const branch = await readGitCurrentBranch(real);

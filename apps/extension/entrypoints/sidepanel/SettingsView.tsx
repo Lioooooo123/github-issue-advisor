@@ -199,9 +199,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="code-box">{liveHealth.configPath}</div>
 
           <div className="field">
+            <label>GitHub CLI (gh) 状态</label>
+            <span className="field-hint">
+              {liveHealth.ghAvailable
+                ? "已登录（优先使用 gh 拉取完整 Issue 正文、评论及私有仓库）"
+                : "未检测到登录状态（将回退 GitHub REST API / 页面 DOM 提取）"}
+            </span>
+          </div>
+
+          <div className="field">
             <label>扫描根目录 (scanRoots)</label>
             {liveHealth.scanRoots.length === 0 ? (
-              <span className="field-hint">未配置扫描目录</span>
+              <span className="field-hint">
+                未配置扫描目录（默认会自动探测 ~/dev、~/repos、~/workspace、~/Projects 等常见目录，也可手动在 config.json 中添加，支持 ~ 路径）
+              </span>
             ) : (
               <div className="code-box">{liveHealth.scanRoots.join("\n")}</div>
             )}

@@ -74,6 +74,40 @@ export function isPathInsideSnapshot(
   );
 }
 
+/**
+ * Converts a path inside the snapshot into a clean POSIX-style relative path.
+ * Returns `""` when the path points at the snapshot root directory itself,
+ * or `null` if it lies outside the snapshot.
+ */
+function toSnapshotRelPath(
+  rawLocationPath: string,
+  snapshotRoot: string,
+  snapshotRealRoot: string,
+): string | null {
+  const cleaned = rawLocationPath.trim();
+  if (!cleaned) return "";
+
+  const resolvedCandidate = path.isAbsolute(cleaned)
+    ? path.resolve(cleaned)
+    : path.resolve(snapshotRealRoot, cleaned);
+
+  let effectivePath = resolvedCandidate;
+  try {
+    effectivePath = fs.realpathSync(resolvedCandidate);
+  } catch {
+    // non-existent path: fall back to lexical relative check
+  }
+
+  for (const root of [snapshotRealRoot, snapshotRoot]) {
+    const rel = path.relative(root, effectivePath);
+    if (rel === "" || rel === ".") return "";
+    if (!rel.startsWith("..") && !path.isAbsolute(rel)) {
+      return rel.split(path.sep).join("/");
+    }
+  }
+  return null;
+}
+
 export interface PermissionDecisionOptions {
   aborted?: boolean;
   snapshotPath?: string;
@@ -157,6 +191,8 @@ export function decideReadOnlyPermission(
 }
 
 export interface RunPromptCallbacks {
+  onSessionReady?: (readOnlyModeApplied: string | null) => void;
+  onPhaseChange?: (message: string) => void;
   onToolActivity?: (activity: {
     title: string;
     kind?: string;
@@ -184,6 +220,8 @@ interface ActivePromptCollector {
   outOfScopePaths: Set<string>;
   modeEscapedTo: string | null;
   aborted: boolean;
+  phase: "idle" | "tools" | "thinking" | "generating";
+  onPhaseChange?: RunPromptCallbacks["onPhaseChange"];
   onToolActivity?: RunPromptCallbacks["onToolActivity"];
   onBoundaryViolation?: () => void;
 }
@@ -241,6 +279,53 @@ function defaultTransportFactory(spec: AgentRuntimeSpec, cwd: string) {
 
 function isAuthErrorMessage(msg: string): boolean {
   return /auth|login|unauthorized|api.?key|credential|sign.?in|401/i.test(msg);
+}
+
+function isQuotaOrLimitErrorMessage(msg: string): boolean {
+  return /usage limit|rate.?limit|quota|insufficient.?credit|billing|subscribe|switch models|429/i.test(
+    msg,
+  );
+}
+
+function formatAcpError(err: unknown): string {
+  if (err instanceof Error) {
+    const withData = err as Error & { data?: unknown };
+    if (withData.data !== undefined && withData.data !== null) {
+      const dataStr =
+        typeof withData.data === "string"
+          ? withData.data
+          : JSON.stringify(withData.data);
+      if (dataStr && !err.message.includes(dataStr)) {
+        return `${err.message}: ${dataStr}`;
+      }
+    }
+    return err.message;
+  }
+  if (err && typeof err === "object") {
+    const obj = err as { message?: unknown; data?: unknown };
+    const parts: string[] = [];
+    if (typeof obj.message === "string" && obj.message.trim()) {
+      parts.push(obj.message.trim());
+    }
+    if (typeof obj.data === "string" && obj.data.trim()) {
+      parts.push(obj.data.trim());
+    } else if (obj.data && typeof obj.data === "object") {
+      const dataObj = obj.data as { details?: unknown; message?: unknown };
+      if (typeof dataObj.details === "string" && dataObj.details.trim()) {
+        parts.push(dataObj.details.trim());
+      } else if (typeof dataObj.message === "string" && dataObj.message.trim()) {
+        parts.push(dataObj.message.trim());
+      } else {
+        try {
+          parts.push(JSON.stringify(obj.data));
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (parts.length > 0) return parts.join(": ");
+  }
+  return String(err);
 }
 
 function extractToolFilePaths(update: SessionUpdate): string[] {
@@ -427,26 +512,47 @@ export class AcpClientPool {
         if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
           if (update.sessionUpdate === "tool_call") {
             collector.textAfterLastTool = "";
+            collector.phase = "tools";
           }
           const paths = extractToolFilePaths(update);
+          const relFiles: string[] = [];
           for (const p of paths) {
             // H4: detect out-of-snapshot file accesses even when agent bypasses requestPermission
             if (!isPathInsideSnapshot(p, collector.snapshotPath, collector.snapshotRealPath)) {
               collector.outOfScopePaths.add(p);
               collector.onBoundaryViolation?.();
             } else {
-              collector.observedFiles.add(p);
+              const rel = toSnapshotRelPath(p, collector.snapshotPath, collector.snapshotRealPath);
+              if (rel) {
+                relFiles.push(rel);
+                collector.observedFiles.add(rel);
+              }
             }
           }
-          const title = update.title ?? (paths[0] ? `读取 ${paths[0]}` : "查阅代码");
+          const rawTitle = typeof update.title === "string" ? update.title.trim() : "";
+          // Suppress empty tool_call_update status ticks that carry neither title nor file paths
+          if (update.sessionUpdate === "tool_call_update" && !rawTitle && relFiles.length === 0) {
+            return;
+          }
+          const firstRelFile = relFiles[0];
+          const title = rawTitle || (firstRelFile ? `读取 ${firstRelFile}` : "查阅代码");
           collector.onToolActivity?.({
             title,
             kind: update.kind ?? undefined,
-            filePath: paths[0],
+            filePath: firstRelFile,
             filesReadCount: collector.observedFiles.size,
           });
+        } else if (update.sessionUpdate === "agent_thought_chunk") {
+          if (collector.phase !== "thinking") {
+            collector.phase = "thinking";
+            collector.onPhaseChange?.("Agent 正在推理分析代码与 Issue...");
+          }
         } else if (update.sessionUpdate === "agent_message_chunk") {
           if (update.content.type === "text" && update.content.text) {
+            if (collector.phase !== "generating") {
+              collector.phase = "generating";
+              collector.onPhaseChange?.("Agent 正在生成结构化处理建议...");
+            }
             collector.textAfterLastTool += update.content.text;
             collector.allAssistantText += update.content.text;
           }
@@ -500,7 +606,7 @@ export class AcpClientPool {
     } catch (err) {
       this.disposeProcessByRef(managed);
       const stderr = transport.getStderrTail?.() ?? "";
-      const message = err instanceof Error ? err.message : String(err);
+      const message = formatAcpError(err);
       if (isAuthErrorMessage(`${message} ${stderr}`)) {
         throw new BridgeAcpError(
           "agent_auth_required",
@@ -677,6 +783,7 @@ export class AcpClientPool {
 
       sessionEntry!.busy = true;
       const sessionId = sessionEntry!.sessionId;
+      callbacks?.onSessionReady?.(sessionEntry!.readOnlyModeApplied);
 
       let timedOut = false;
       let boundaryAborted = false;
@@ -711,6 +818,8 @@ export class AcpClientPool {
         outOfScopePaths: new Set<string>(),
         modeEscapedTo: null,
         aborted: false,
+        phase: "idle",
+        onPhaseChange: callbacks?.onPhaseChange,
         onToolActivity: callbacks?.onToolActivity,
         onBoundaryViolation: () => {
           boundaryAborted = true;
@@ -740,12 +849,15 @@ export class AcpClientPool {
       }, timeoutMs);
       timer.unref();
 
-      const executePrompt = async (text: string): Promise<string> => {
+      const executePrompt = async (
+        text: string,
+      ): Promise<{ afterLastTool: string; allText: string }> => {
         if (signal?.aborted) {
           throw new BridgeAcpError("analysis_cancelled", "分析已取消");
         }
         collector.textAfterLastTool = "";
         collector.allAssistantText = "";
+        collector.phase = "idle";
 
         const hardDeadlinePromise = new Promise<never>((_resolve, reject) => {
           resolveHardDeadline = reject;
@@ -763,7 +875,7 @@ export class AcpClientPool {
           if (err instanceof BridgeAcpError) {
             throw err;
           }
-          const msg = err instanceof Error ? err.message : String(err);
+          const msg = formatAcpError(err);
           if (timedOut) {
             throw timeoutErr;
           }
@@ -772,13 +884,25 @@ export class AcpClientPool {
           }
           if (boundaryAborted) {
             // Let outer handler surface boundary warning cleanly
-            return collector.textAfterLastTool.trim() || collector.allAssistantText.trim();
+            return {
+              afterLastTool: collector.textAfterLastTool.trim(),
+              allText: collector.allAssistantText.trim(),
+            };
           }
           if (isAuthErrorMessage(msg)) {
+            proc.issueSessions.delete(issueKey);
             throw new BridgeAcpError(
               "agent_auth_required",
               `Agent (${spec.label}) 鉴权失败：${msg}`,
-              `请在终端完成 ${spec.command} 登录后重试。`,
+              `请在终端完成 ${spec.command} 登录后重试，或在设置中切换其他可用 Agent。`,
+            );
+          }
+          if (isQuotaOrLimitErrorMessage(msg)) {
+            proc.issueSessions.delete(issueKey);
+            throw new BridgeAcpError(
+              "agent_auth_required",
+              `Agent (${spec.label}) 触发额度或限流限制：${msg}`,
+              `可在设置中切换其他已安装的 ACP Agent，或在终端切换 ${spec.command} 的模型/登录账号后重试。`,
             );
           }
           proc.issueSessions.delete(issueKey);
@@ -792,7 +916,23 @@ export class AcpClientPool {
           throw new BridgeAcpError("analysis_cancelled", "分析已取消");
         }
 
-        return collector.textAfterLastTool.trim() || collector.allAssistantText.trim();
+        return {
+          afterLastTool: collector.textAfterLastTool.trim(),
+          allText: collector.allAssistantText.trim(),
+        };
+      };
+
+      const parsePromptOutput = (output: { afterLastTool: string; allText: string }) => {
+        if (output.afterLastTool) {
+          const parsedAfter = parseAnalysisResult(output.afterLastTool);
+          if (parsedAfter.ok) return parsedAfter;
+          if (output.allText && output.allText !== output.afterLastTool) {
+            const parsedAll = parseAnalysisResult(output.allText);
+            if (parsedAll.ok) return parsedAll;
+          }
+          return parsedAfter;
+        }
+        return parseAnalysisResult(output.allText);
       };
 
       try {
@@ -821,7 +961,7 @@ export class AcpClientPool {
           );
         }
 
-        const parsedFirst = parseAnalysisResult(firstOutput);
+        const parsedFirst = parsePromptOutput(firstOutput);
         if (parsedFirst.ok) {
           return {
             result: parsedFirst.data,
@@ -844,7 +984,7 @@ export class AcpClientPool {
           );
         }
 
-        const parsedSecond = parseAnalysisResult(repairedOutput);
+        const parsedSecond = parsePromptOutput(repairedOutput);
         if (parsedSecond.ok) {
           return {
             result: parsedSecond.data,

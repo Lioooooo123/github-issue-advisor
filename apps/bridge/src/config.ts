@@ -159,24 +159,47 @@ export async function loadOrCreateToken(): Promise<{ token: string; created: boo
   return { token, created: true };
 }
 
-function defaultScanRoots(): string[] {
-  const home = os.homedir();
+export function expandHomePath(rawPath: string, homeDir: string = os.homedir()): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === "~") return homeDir;
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.join(homeDir, trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+function defaultScanRoots(homeDir: string = os.homedir()): string[] {
   return [
-    path.join(home, "workspace"),
-    path.join(home, "Workspace"),
-    path.join(home, "Projects"),
-    path.join(home, "projects"),
-    path.join(home, "code"),
-    path.join(home, "Code"),
+    path.join(homeDir, "workspace"),
+    path.join(homeDir, "Workspace"),
+    path.join(homeDir, "Projects"),
+    path.join(homeDir, "projects"),
+    path.join(homeDir, "code"),
+    path.join(homeDir, "Code"),
+    path.join(homeDir, "dev"),
+    path.join(homeDir, "Dev"),
+    path.join(homeDir, "repos"),
+    path.join(homeDir, "Repos"),
+    path.join(homeDir, "Developer"),
+    path.join(homeDir, "Documents", "GitHub"),
+    path.join(homeDir, "src"),
+    path.join(homeDir, "git"),
   ];
 }
 
-async function detectExistingDefaultRoots(): Promise<string[]> {
+export async function detectExistingDefaultRoots(
+  homeDir: string = os.homedir(),
+): Promise<string[]> {
   const found: string[] = [];
-  for (const dir of defaultScanRoots()) {
+  const seen = new Set<string>();
+  for (const dir of defaultScanRoots(homeDir)) {
     try {
       const stat = await fs.stat(dir);
-      if (stat.isDirectory()) found.push(dir);
+      if (!stat.isDirectory()) continue;
+      const real = await fs.realpath(dir).catch(() => dir);
+      if (seen.has(real)) continue;
+      seen.add(real);
+      found.push(dir);
     } catch {
       // skip missing
     }
@@ -193,14 +216,22 @@ export async function loadOrCreateConfig(): Promise<BridgeConfigFile> {
     const portEnv = process.env.ISSUE_ADVISOR_PORT
       ? Number.parseInt(process.env.ISSUE_ADVISOR_PORT, 10)
       : undefined;
+    const rawScanRoots = Array.isArray(parsed.scanRoots)
+      ? parsed.scanRoots.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+      : await detectExistingDefaultRoots();
+    const expandedOverrides: Record<string, string> = {};
+    if (parsed.repoOverrides && typeof parsed.repoOverrides === "object") {
+      for (const [slug, targetPath] of Object.entries(parsed.repoOverrides)) {
+        if (typeof targetPath === "string" && targetPath.trim()) {
+          expandedOverrides[slug] = expandHomePath(targetPath);
+        }
+      }
+    }
     return {
       port: portEnv && Number.isFinite(portEnv) ? portEnv : (parsed.port ?? DEFAULT_BRIDGE_PORT),
       selectedAgentId: parsed.selectedAgentId ?? "opencode",
-      scanRoots: Array.isArray(parsed.scanRoots) ? parsed.scanRoots : [],
-      repoOverrides:
-        parsed.repoOverrides && typeof parsed.repoOverrides === "object"
-          ? parsed.repoOverrides
-          : {},
+      scanRoots: rawScanRoots.map((p) => expandHomePath(p)),
+      repoOverrides: expandedOverrides,
       customAgents:
         parsed.customAgents && typeof parsed.customAgents === "object"
           ? parsed.customAgents

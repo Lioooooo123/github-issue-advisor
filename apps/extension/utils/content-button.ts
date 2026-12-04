@@ -77,8 +77,8 @@ export function createButtonSynchronizer(deps: SyncButtonDeps) {
 
   const findMountContainer = (): { container: Element; floating: boolean } => {
     const headerSelectors = [
-      '[data-testid="issue-header"] [class*="Actions"]',
       '[data-component="PH_Actions"]',
+      '[data-testid="issue-header"] [class*="Actions"]',
       ".gh-header-actions",
     ];
     for (const sel of headerSelectors) {
