@@ -13,6 +13,7 @@ interface SettingsViewProps {
   settings: ExtensionSettings;
   health: BridgeHealth | null;
   onBack: () => void;
+  onHealthRead: (actual: BridgeHealth) => void;
   onSaved: (nextSettings: ExtensionSettings, nextHealth: BridgeHealth) => void | Promise<void>;
 }
 
@@ -25,6 +26,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   health,
   onBack,
+  onHealthRead,
   onSaved,
 }) => {
   const [bridgeUrl, setBridgeUrl] = useState(settings.bridgeUrl);
@@ -53,7 +55,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       url: string,
       tok: string,
       agentId: string,
-      savedOverrides: Record<string, string>,
       forceRefresh = false,
     ) => {
       if (!agentId || !tok) return;
@@ -65,7 +66,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         const res = await probeAgentOptions(url, tok, agentId, forceRefresh);
         if (sequence !== probeSequence.current) return;
         setProbeData(res);
-        setDraftSessionOptions(savedOverrides);
       } catch (err) {
         if (sequence !== probeSequence.current) return;
         setProbeData(null);
@@ -77,31 +77,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     [],
   );
 
+  const activeAgent = liveHealth?.agents.find((agent) => agent.id === effectiveAgentId);
+
   useEffect(() => {
     ++probeSequence.current;
     setProbeData(null);
     setProbeError(null);
     setProbing(false);
-    if (!paired || !liveHealth || !effectiveAgentId) return;
-    const agent = liveHealth.agents.find((a) => a.id === effectiveAgentId);
-    if (!agent?.available) {
-      setProbeData(null);
-      setProbeError(null);
-      return;
-    }
-    const saved = liveHealth.agentSessionOptions?.[effectiveAgentId] ?? {};
-    setDraftSessionOptions(saved);
+    if (!paired || !activeAgent?.available || !effectiveAgentId) return;
     void loadAgentOptions(
       settings.bridgeUrl,
       settings.token,
       effectiveAgentId,
-      saved,
       false,
     );
     return () => { ++probeSequence.current; };
-  }, [paired, settings.bridgeUrl, settings.token, effectiveAgentId, liveHealth, loadAgentOptions]);
+  }, [paired, settings.bridgeUrl, settings.token, effectiveAgentId, activeAgent?.available, loadAgentOptions]);
 
-  const activeAgent = liveHealth?.agents.find((a) => a.id === effectiveAgentId);
   const savedOptions = liveHealth?.agentSessionOptions?.[effectiveAgentId] ?? {};
   const agentChanged = paired && !!liveHealth && (
     effectiveAgentId !== liveHealth.selectedAgentId || !sameOptions(savedOptions, draftSessionOptions)
@@ -155,6 +147,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         await updateSelectedAgent(cleanedUrl, cleanedToken, effectiveAgentId, draftSessionOptions);
         phase = "verify";
         nextHealth = await fetchBridgeHealth(cleanedUrl, cleanedToken);
+        setLiveHealth(nextHealth);
+        onHealthRead(nextHealth);
         if (nextHealth.selectedAgentId !== effectiveAgentId ||
             !sameOptions(nextHealth.agentSessionOptions?.[effectiveAgentId] ?? {}, draftSessionOptions)) {
           setStatusMsg({ kind: "err", text: "Bridge 返回的配置与所选配置不一致。请重新核对后再保存。" });
@@ -165,6 +159,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       await onSaved({ ...settings, bridgeUrl: cleanedUrl, token: cleanedToken }, nextHealth);
       setSelectedAgentId(nextHealth.selectedAgentId);
       setLiveHealth(nextHealth);
+      setDraftSessionOptions(nextHealth.agentSessionOptions?.[nextHealth.selectedAgentId] ?? {});
       setStatusMsg({ kind: "ok", text: agentChanged
         ? `已核对并保存。下次分析使用 ${activeAgent?.label ?? effectiveAgentId}。`
         : `连接成功 · ${nextHealth.selectedAgentId}` });
@@ -215,6 +210,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             onChange={(e) => {
               const nextId = e.target.value;
               setSelectedAgentId(nextId);
+              setDraftSessionOptions(liveHealth?.agentSessionOptions?.[nextId] ?? {});
             }}
             disabled={!liveHealth || !paired || testing}
           >
@@ -253,7 +249,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     settings.bridgeUrl,
                     settings.token,
                     effectiveAgentId,
-                    draftSessionOptions,
                     true,
                   );
                 }}

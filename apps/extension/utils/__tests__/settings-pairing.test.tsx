@@ -18,7 +18,7 @@ it("keeps a rejected pairing draft editable and saves only after successful veri
   try {
     await act(async () => root.render(<SettingsView
       settings={{ bridgeUrl: "http://127.0.0.1:4319", token: "draft", preferredLocalPaths: {} }}
-      health={null} onBack={() => {}} onSaved={onSaved}
+      health={null} onHealthRead={() => {}} onBack={() => {}} onSaved={onSaved}
     />));
     const submit = host.querySelector<HTMLButtonElement>("button.btn-primary")!;
     await act(async () => submit.click());
@@ -39,18 +39,23 @@ it("keeps a rejected pairing draft editable and saves only after successful veri
 it("requires confirmation and reports a mismatching Bridge readback without saving locally", async () => {
   const health = {
     ok: true, version: "1", selectedAgentId: "a", configPath: "", ghAvailable: false,
-    agents: ["a", "b"].map(id => ({ id, label: id.toUpperCase(), available: true,
+    agents: ["a", "b", "c"].map(id => ({ id, label: id.toUpperCase(), available: true,
       readOnlyVerified: true, readOnlyNote: "", commandPreview: id })),
     agentSessionOptions: {}, scanRoots: [], repoOverrides: {},
   };
   const writes = vi.fn();
+  const onHealthRead = vi.fn();
+  let actualAgent = "a";
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     if (url.endsWith("/probe")) return Response.json({
       agentId: JSON.parse(String(init.body)).agentId, options: [], readOnlyModes: ["plan"],
     });
-    if (init.method === "PUT") writes();
-    return Response.json(health);
+    if (init.method === "PUT") {
+      writes();
+      actualAgent = writes.mock.calls.length === 1 ? "c" : "b";
+    }
+    return Response.json({ ...health, selectedAgentId: actualAgent });
   });
   const host = document.createElement("div");
   document.body.append(host);
@@ -59,7 +64,7 @@ it("requires confirmation and reports a mismatching Bridge readback without savi
   try {
     await act(async () => root.render(<SettingsView health={health} settings={{
       bridgeUrl: "http://127.0.0.1:4319", token: "test", preferredLocalPaths: {},
-    }} onBack={() => {}} onSaved={onSaved} />));
+    }} onHealthRead={onHealthRead} onBack={() => {}} onSaved={onSaved} />));
     const agent = host.querySelector<HTMLSelectElement>("#agent-select")!;
     await act(async () => {
       agent.value = "b";
@@ -73,6 +78,15 @@ it("requires confirmation and reports a mismatching Bridge readback without savi
     expect(writes).toHaveBeenCalledTimes(1);
     expect(onSaved).not.toHaveBeenCalled();
     expect(host.querySelector('[role="alert"]')?.textContent).toContain("不一致");
+    await act(async () => submit.click());
+    expect(host.querySelector(".settings-review")?.textContent).toContain("C → B");
+    onSaved.mockRejectedValueOnce(new Error("storage unavailable"));
+    await act(async () => submit.click());
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("本地设置");
+    await act(async () => submit.click());
+    expect(onHealthRead.mock.calls.map(([state]) => state.selectedAgentId)).toEqual(["c", "b"]);
+    expect(writes).toHaveBeenCalledTimes(2);
+    expect(onSaved).toHaveBeenCalledTimes(2);
   } finally {
     await act(async () => root.unmount());
     host.remove();
