@@ -151,3 +151,57 @@ it("reports a failed connection retest with the previously verified credentials"
     vi.unstubAllGlobals();
   }
 });
+
+it.each([true, false])("reviews and clears a saved CLI model when model support is %s", async supportsModel => {
+  const health = {
+    ok: true, version: "1", selectedAgentId: "codex-cli", configPath: "", ghAvailable: true,
+    agents: [{ id: "codex-cli", label: "Codex", available: true, transport: "cli" as const,
+      readOnlyVerified: true, readOnlyNote: "", commandPreview: "codex exec" }],
+    agentSessionOptions: { "codex-cli": { model: "old-model" }, "claude-cli": { model: "sonnet" } },
+    scanRoots: [], repoOverrides: {},
+  };
+  const writes: unknown[] = [];
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (url.endsWith("/probe")) return Response.json({
+      agentId: "codex-cli", options: [], readOnlyModes: [], cliModelSuggestions: supportsModel ? ["new-model"] : undefined,
+    });
+    if (init.method === "PUT") writes.push(JSON.parse(String(init.body)));
+    return Response.json(writes.length ? { ...health, agentSessionOptions: { "claude-cli": { model: "sonnet" } } } : health);
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const onSaved = vi.fn();
+  try {
+    await act(async () => root.render(<SettingsView health={health} settings={{
+      bridgeUrl: "http://127.0.0.1:4319", token: "test", preferredLocalPaths: {},
+    }} onHealthRead={() => {}} onBack={() => {}} onSaved={onSaved} />));
+    if (supportsModel) {
+      const input = host.querySelector<HTMLInputElement>("#cli-model")!;
+      expect(input?.value).toBe("old-model");
+      const edit = async (value: string) => act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await edit("--help");
+      expect(host.querySelector<HTMLButtonElement>("button[type=submit]")?.disabled).toBe(true);
+      await edit("");
+    } else {
+      const reset = Array.from(host.querySelectorAll("button")).find(node => node.textContent === "恢复 CLI 默认");
+      expect(reset).toBeDefined();
+      await act(async () => reset!.click());
+    }
+    const submit = host.querySelector<HTMLButtonElement>("button[type=submit]")!;
+    await act(async () => submit.click());
+    expect(host.querySelector(".settings-review")?.textContent).toContain("old-model → CLI 默认");
+    expect(writes).toEqual([]);
+    await act(async () => submit.click());
+    expect(writes).toEqual([{ selectedAgentId: "codex-cli", agentSessionOptions: {} }]);
+    expect(onSaved).toHaveBeenCalledOnce();
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});

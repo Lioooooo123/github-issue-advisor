@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import type { AgentProbeResponse, BridgeHealth } from "@issue-advisor/shared";
+import { isCliModelId, type AgentProbeResponse, type BridgeHealth } from "@issue-advisor/shared";
 import {
   BridgeHttpError,
   fetchBridgeHealth,
@@ -134,8 +134,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const value = draftSessionOptions[option.id];
     return value !== undefined && !option.options.some(choice => choice.value === value);
   });
+  const cliModels = directCli && probeData?.agentId === effectiveAgentId ? probeData.cliModelSuggestions : undefined;
+  const unsupportedSavedModel = directCli && probeData?.agentId === effectiveAgentId && cliModels === undefined && !!savedOptions.model;
+  const cliModel = draftSessionOptions.model ?? "";
+  const invalidModel = cliModels !== undefined && !!cliModel && !isCliModelId(cliModel);
   const cannotApply = agentChanged && (!activeAgent?.available || probing ||
-    probeData?.agentId !== effectiveAgentId || (!directCli && !probeData?.readOnlyModes.length) || !!missingChoice);
+    probeData?.agentId !== effectiveAgentId || (!directCli && !probeData?.readOnlyModes.length) || !!missingChoice || invalidModel || (unsupportedSavedModel && !!cliModel));
 
   const upToDate = !!liveHealth && !connectionFailed && paired && !agentChanged && !connectionOpen && statusMsg?.kind !== "err";
 
@@ -348,7 +352,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="acp-options-box">
                   <div className="section-header" style={{ marginBottom: 4 }}>
                     <span className="section-title">
-                      {directCli ? "CLI 运行环境" : "模型与运行参数"}
+                      {directCli ? "CLI 模型" : "模型与运行参数"}
                     </span>
                     <button
                       type="button"
@@ -384,7 +388,41 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {missingChoice && (
                     <span id="acp-option-error" className="settings-error" role="alert">{missingChoice.name} 的原选项已不可用，请重新选择。</span>
                   )}
-                  {probeData && probeData.options.length === 0 && (
+                  {cliModels && (
+                    <div className="field">
+                      <label htmlFor="cli-model">分析模型</label>
+                      <input id="cli-model" type="text" list="cli-model-list" autoComplete="off" spellCheck={false}
+                        value={cliModel} placeholder="CLI 默认" readOnly={testing}
+                        aria-invalid={invalidModel || undefined} aria-describedby="cli-model-hint"
+                        onChange={event => {
+                          const value = event.currentTarget.value.trim();
+                          setDraftSessionOptions(previous => {
+                            const next = { ...previous };
+                            if (value) next.model = value;
+                            else delete next.model;
+                            return next;
+                          });
+                        }} />
+                      <datalist id="cli-model-list">{cliModels.map(id => <option key={id} value={id} />)}</datalist>
+                      <span id="cli-model-hint" className={invalidModel ? "settings-error" : "field-hint"}>
+                        {invalidModel ? "请填写有效的模型 ID，或清空以恢复默认。"
+                          : cliModels.length ? "可从列表选择，也可输入账户支持的模型 ID。留空使用 CLI 默认模型。"
+                          : "输入账户支持的模型 ID。留空使用 CLI 默认模型。"}
+                      </span>
+                    </div>
+                  )}
+                  {unsupportedSavedModel && (
+                    <div className="field">
+                      <span className="field-hint">{cliModel
+                        ? `当前 CLI 不支持指定模型，已保存的模型为 ${savedOptions.model}。`
+                        : "下次分析将使用 CLI 默认模型。"}</span>
+                      {cliModel && <div><button type="button" className="btn btn-xs" disabled={testing}
+                        onClick={() => { setDraftSessionOptions({}); setReviewing(false); setStatusMsg(null); }}>
+                        恢复 CLI 默认
+                      </button></div>}
+                    </div>
+                  )}
+                  {probeData && !unsupportedSavedModel && cliModels === undefined && probeData.options.length === 0 && (
                     <span className="field-hint">{directCli ? "已检测到所需 CLI 参数。" : "该 Agent 未暴露可调整的会话参数，将使用默认配置。"}</span>
                   )}
 
@@ -515,6 +553,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div>默认 Agent：{effectiveAgentId !== liveHealth?.selectedAgentId && (
               <>{liveHealth?.agents.find(agent => agent.id === liveHealth.selectedAgentId)?.label ?? liveHealth?.selectedAgentId} → </>
             )}{activeAgent?.label}</div>
+            {(cliModels || unsupportedSavedModel) && <div>分析模型：{savedOptions.model !== draftSessionOptions.model &&
+              <>{savedOptions.model || "CLI 默认"} → </>}{cliModel || "CLI 默认"}</div>}
             {probeData?.options.map(option => {
               const value = draftSessionOptions[option.id] ?? option.currentValue;
               const previous = savedOptions[option.id] ?? option.currentValue;

@@ -149,7 +149,7 @@ export function getBuiltinAgentSpecs(): AgentRuntimeSpec[] {
       ],
       readOnlyModeCandidates: [],
       readOnlyVerified: true,
-      readOnlyNote: "使用本机 Codex 登录和 CLI 内置默认模型。每轮在只读空目录中分析 Bridge 提供的内容。",
+      readOnlyNote: "使用本机 Codex 登录。每轮在只读空目录中分析 Bridge 提供的内容。",
     },
     {
       transport: "cli",

@@ -1286,6 +1286,7 @@ export const App: React.FC = () => {
                   <IconAlert size={14} />
                   {uiError.code === "repo_needs_clone"
                     ? "本机未找到该仓库"
+                    : uiError.code === "agent_model_unavailable" ? "所选模型不可用"
                     : uiError.code === "agent_auth_required"
                       ? "Agent 鉴权或额度受限"
                       : uiError.code === "readonly_unverified"
@@ -1326,14 +1327,14 @@ export const App: React.FC = () => {
                         仅基于 Issue 分析
                       </button>
                     </>
-                  ) : uiError.code === "readonly_unverified" ? (
+                  ) : (uiError.code === "readonly_unverified" || uiError.code === "agent_model_unavailable") ? (
                     <>
                       <button
                         className="btn btn-primary"
                         type="button"
                         onClick={() => setView("settings")}
                       >
-                        切换已验证 Agent
+                        {uiError.code === "agent_model_unavailable" ? "修改分析模型" : "切换已验证 Agent"}
                       </button>
                     </>
                   ) : (

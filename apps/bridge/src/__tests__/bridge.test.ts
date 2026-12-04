@@ -463,9 +463,10 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
       "#!/usr/bin/env node",
       "const fs = require('node:fs');",
       "const args = process.argv.slice(2);",
+      "if (args[0] === 'debug') { console.log(JSON.stringify({models:[{slug:'example-model',visibility:'list'},{slug:'hidden',visibility:'hide'}]})); process.exit(0); }",
       "if (args.includes('--help')) {",
       `  if (${JSON.stringify(command)} === 'codex' && args[0] !== 'exec') process.exit(2);`,
-      "  console.log('--safe-mode --strict-mcp-config --tools --disallowedTools --disable-slash-commands --no-session-persistence --output-format --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config --config --disable --sandbox --color');process.exit(0);",
+      "  console.log('--model --safe-mode --strict-mcp-config --tools --disallowedTools --disable-slash-commands --no-session-persistence --output-format --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config --config --disable --sandbox --color');process.exit(0);",
       "}",
       "const prompt = fs.readFileSync(0, 'utf8');",
       `if (${JSON.stringify(command)} === 'codex' && !prompt) { console.error(fs.existsSync(${JSON.stringify(log + ".incompatible")}) ? 'Error: Unknown feature flag' : 'No prompt provided via stdin.'); process.exit(1); }`,
@@ -482,6 +483,14 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
       const headers = { Authorization: "Bearer test", "Content-Type": "application/json" };
       const probe = await fetch(base + "/api/agent/probe", {method: "POST", headers, body: JSON.stringify({agentId})});
       expect(probe.status).toBe(200);
+      expect((await probe.json()).cliModelSuggestions).toEqual(command === "codex" ? ["example-model"] : expect.arrayContaining(["sonnet"]));
+      const configure = (agentSessionOptions: Record<string, string>) => fetch(base + "/api/config", {
+        method: "PUT", headers, body: JSON.stringify({selectedAgentId: agentId, agentSessionOptions}),
+      });
+      const model = command === "claude" ? "claude-haiku-4-5@20251001" : "example-model";
+      expect((await configure({ model: " " + model + " " })).status).toBe(200);
+      expect((await configure({ model: "--help" })).status).toBe(400);
+      expect((await configure({ tools: "all" })).status).toBe(400);
       if (command === "codex") {
         await fs.writeFile(log + ".incompatible", "");
         const incompatible = await fetch(base + "/api/agent/probe", {method:"POST", headers,
@@ -498,6 +507,9 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
           result: expect.objectContaining({summary: "CLI result"}) }) });
       const invocation = JSON.parse(await fs.readFile(log, "utf8"));
       expect(invocation.prompt).toContain(issue.title);
+      const modelIndex = invocation.args.indexOf("--model");
+      expect(modelIndex).toBeGreaterThanOrEqual(0);
+      expect(invocation.args[modelIndex + 1]).toBe(model);
       if (command === "codex") {
         expect(invocation.args[0]).toBe("exec");
         expect(invocation.args.at(-1)).toBe("-");
@@ -506,9 +518,7 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
         expect(invocation.args).toEqual(expect.arrayContaining(["--tools", "", "--strict-mcp-config", "--safe-mode"]));
       }
       expect(await fs.realpath(invocation.cwd)).toBe(await fs.realpath(path.join(process.env.ISSUE_ADVISOR_HOME!, "empty-cwd")));
-      const unsupported = await fetch(base + "/api/config", { method: "PUT", headers,
-        body: JSON.stringify({selectedAgentId: agentId, agentSessionOptions: {model:"x"}}) });
-      expect(unsupported.status).toBe(400);
+      expect((await configure({})).status).toBe(200);
       const verify = vi.spyOn(verification, "verifyAndEnrichResult").mockImplementationOnce(async result => {
         await fetch(base + "/api/analyze/cancel", { method: "POST", headers, body: JSON.stringify({issueKey:issue.key}) });
         return result;
@@ -517,6 +527,7 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
         const second = await fetch(base + "/api/analyze", { method: "POST", headers,
           body: JSON.stringify({issueSnapshot: issue, repoModePreference:"issue_only"}) });
         const events = await parseSseEvents(second);
+        expect(JSON.parse(await fs.readFile(log, "utf8")).args).not.toContain("--model");
         expect(events.some(item => item.event === "result")).toBe(false);
         expect(events).toContainEqual({event:"error", data:expect.objectContaining({code:"analysis_cancelled"})});
       } finally {

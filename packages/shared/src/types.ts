@@ -172,9 +172,14 @@ export const AgentSessionOptionSchema = z.object({
 });
 export type AgentSessionOption = z.infer<typeof AgentSessionOptionSchema>;
 
+export function isCliModelId(value: string): boolean {
+  return value.length <= 256 && /^[a-zA-Z0-9][a-zA-Z0-9@._:/\[\]-]*$/u.test(value);
+}
+
 export const AgentProbeResponseSchema = z.object({
   agentId: z.string(),
   options: z.array(AgentSessionOptionSchema),
+  cliModelSuggestions: z.array(z.string()).optional(),
   readOnlyModes: z.array(z.string()),
 });
 export type AgentProbeResponse = z.infer<typeof AgentProbeResponseSchema>;
@@ -225,6 +230,7 @@ export type AnalyzeErrorCode =
   | "unauthorized"
   | "agent_not_found"
   | "agent_auth_required"
+  | "agent_model_unavailable"
   | "readonly_unverified"
   | "repo_not_found"
   | "analysis_timeout"

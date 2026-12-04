@@ -70,3 +70,11 @@ it.skipIf(process.platform === "win32")("cancels the native process behind a CLI
     await result.catch(() => {});
   }
 });
+
+it("points users back to model settings when the CLI rejects their chosen model", async () => {
+  await expect(runCliAnalysis({
+    spec: { ...preset, command: process.execPath, args: ["-e", "console.error('model_not_found'); process.exit(1)", "--"] },
+    issueKey: "sample/demo#1", snapshotPath: "", promptText: "test", timeoutMs: 5000,
+    sessionOptions: { model: "unavailable" }, checkSnapshotAfterPrompt: async () => null,
+  })).rejects.toMatchObject({code: "agent_model_unavailable", message: expect.stringContaining("unavailable")});
+});

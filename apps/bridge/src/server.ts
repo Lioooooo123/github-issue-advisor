@@ -25,7 +25,7 @@ import {
   type BridgeConfigFile,
 } from "./config.js";
 import { AnalysisError } from "./analysis-runner.js";
-import { probeCli, runCliAnalysis } from "./cli-client.js";
+import { cliOptionsError, probeCli, runCliAnalysis } from "./cli-client.js";
 import { fetchIssueWithFallback, isGhAuthenticated } from "./issue.js";
 import { runPresearch } from "./presearch.js";
 import {
@@ -375,8 +375,9 @@ export async function startBridgeServer(
           );
           return;
         }
-        if (selected.transport === "cli" && Object.keys(parsed.data.agentSessionOptions ?? {}).length) {
-          sendJson(res, 400, {code: "forbidden_option", message: "CLI 使用本机默认配置。"}, auth.corsOrigin);
+        const cliError = selected.transport === "cli" && cliOptionsError(parsed.data.agentSessionOptions);
+        if (cliError) {
+          sendJson(res, 400, {code: "forbidden_option", message: cliError}, auth.corsOrigin);
           return;
         }
         let nextAgentSessionOptions = { ...(config.agentSessionOptions ?? {}) };
