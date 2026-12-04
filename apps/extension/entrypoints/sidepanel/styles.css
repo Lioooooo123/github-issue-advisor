@@ -924,8 +924,8 @@ button.step-num.checked {
 .settings-error { color: var(--danger-fg); background: var(--danger-subtle); }
 
 /* Agent settings in the narrow extension panel */
-.settings-page { color-scheme: light dark; display: flex; flex-direction: column; flex: 1; min-height: 0; background: var(--bg-subtle); }
-.settings-scroll { gap: 16px; padding: 18px 14px; }
+.settings-page { --settings-inset: 12px; color-scheme: light dark; display: flex; flex-direction: column; flex: 1; min-height: 0; background: var(--bg-subtle); }
+.settings-scroll { gap: 16px; padding: 18px var(--settings-inset); }
 .settings-heading, .settings-footer-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .settings-heading h1 { font-size: 21px; line-height: 1.25; margin: 0; letter-spacing: -.02em; }
 .settings-back.btn { color: var(--fg-muted); background: transparent; min-height: 32px; }
@@ -933,17 +933,39 @@ button.step-num.checked {
 .agent-panel, .settings-disclosure {
   min-width: 0; border: 1px solid var(--border-default); border-radius: 10px; background: var(--bg-canvas);
 }
-.agent-panel { display: grid; gap: 12px; padding: 14px; margin-bottom: 4px; }
+.agent-panel { display: grid; gap: 12px; padding: var(--settings-inset); }
 .agent-picker { min-width: 0; margin: 0; padding: 0; border: 0; }
 .agent-picker legend { font-weight: 650; font-size: 14px; margin-bottom: 10px; padding: 0; }
-.agent-grid { display: grid; gap: 7px; grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr)); }
-.agent-tile { position: relative; display: grid; align-content: center; padding: 9px 28px 9px 11px; min-height: 58px;
-  border: 1px solid var(--border-default); border-radius: 7px; cursor: pointer; }
+.agent-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr));
+  gap: 8px;
+}
+.agent-tile {
+  display: grid;
+  grid-row: span 2;
+  grid-template-rows: subgrid;
+  grid-template-columns: minmax(0, 1fr) 14px;
+  gap: 2px 6px;
+  padding: 9px 10px;
+  min-height: 58px;
+  border: 1px solid var(--border-default);
+  border-radius: 7px;
+  cursor: pointer;
+}
 .agent-tile:hover { border-color: var(--fg-muted); }
 .agent-tile:has(input:checked) { border-color: var(--accent-fg); background: var(--accent-subtle); }
-.agent-tile input { position: absolute; right: 9px; top: 10px; margin: 0; inline-size: 14px; block-size: 14px; accent-color: var(--accent-fg); }
+.agent-tile input {
+  grid-area: 1 / 2;
+  align-self: start;
+  margin: 3px 0 0;
+  inline-size: 14px;
+  block-size: 14px;
+  accent-color: var(--accent-fg);
+}
 .agent-tile:has(:focus-visible), .settings-page :is(summary,button,select,input):focus-visible { outline: 2px solid var(--accent-fg); outline-offset: 2px; }
-.agent-name { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.agent-name { grid-area: 1 / 1; line-height: 20px; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.agent-transport { grid-row: 2; grid-column: 1 / -1; }
 .agent-transport,.settings-current span,.disclosure-meta,.install-state { color: var(--fg-muted); font-size: 12px; }
 .agent-note { display: flex; align-items: flex-start; gap: 7px; margin: 0; color: var(--fg-muted); font-size: 12px; line-height: 1.55; }
 .agent-note svg { margin-top: 2px; }
@@ -952,25 +974,26 @@ button.step-num.checked {
 .settings-page .field-hint { font-size: 12px; overflow-wrap: anywhere; }
 .settings-page .field input, .settings-page .field select { min-width: 0; width: 100%; height: 36px; }
 .settings-page .btn { min-height: 32px; }
-.settings-page .settings-submit { min-height: 38px; padding-inline: 16px; }
-.settings-disclosure > summary { display: flex; align-items: center; gap: 9px; padding: 12px; min-height: 44px; cursor: pointer; font-weight: 600; }
+.settings-footer-row .btn { min-height: 38px; }
+.settings-page .settings-submit { padding-inline: 16px; }
+.settings-disclosure > summary { display: flex; align-items: center; gap: 8px; padding: var(--settings-inset); min-height: 44px; cursor: pointer; font-weight: 600; }
 .settings-disclosure > summary::-webkit-details-marker { display: none; }
 .settings-disclosure > summary svg { color: var(--fg-muted); }
 .disclosure-meta { margin-left: auto; font-weight: normal; }
 .settings-disclosure > summary > svg:last-child { margin-left: auto; }
 .settings-disclosure > summary > .disclosure-meta + svg:last-child { margin-left: 0; }
 .settings-disclosure[open] > summary > svg:last-child { transform: rotate(90deg); }
-.settings-disclosure > .settings-form { border-top: 1px solid var(--border-muted); padding: 12px; }
-.download-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.download-row a { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; }
-.install-state { white-space: nowrap; }
+.settings-disclosure > .settings-form { border-top: 1px solid var(--border-muted); padding: var(--settings-inset); }
+.download-row { display: grid; grid-template-columns: minmax(0, 1fr) 5em; align-items: center; gap: 8px; }
+.download-row a { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 28px; }
+.install-state { text-align: end; white-space: nowrap; }
 .install-state.installed { color: var(--success-fg); }
-.settings-footer { flex: none; padding: 10px 14px; background: var(--bg-canvas); border-top: 1px solid var(--border-default); }
+.settings-footer { flex: none; padding: 10px var(--settings-inset); background: var(--bg-canvas); border-top: 1px solid var(--border-default); }
 .settings-current { min-width: 0; display: grid; gap: 1px; }
 .settings-current strong { overflow-wrap: anywhere; }
 .save-feedback { margin-bottom: 8px; overflow-wrap: anywhere; max-height: 5em; overflow-y: auto; }
 .save-feedback.success { color: var(--success-fg); }
 
-.agent-active { color: var(--accent-fg); }
+.agent-active { color: var(--accent-fg); white-space: nowrap; }
 .settings-footer .settings-review { max-height: 24vh; overflow-y: auto; margin-bottom: 8px; }
 .settings-review + .settings-footer-row { justify-content: flex-start; }
