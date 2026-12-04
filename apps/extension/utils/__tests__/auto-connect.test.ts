@@ -25,3 +25,21 @@ it("leaves manual pairing available if native messaging is unavailable", async (
   vi.stubGlobal("fetch", async () => Response.json({ ok: true }));
   expect(await connectBridge(settings)).toMatchObject({ state: "unpaired", settings });
 });
+
+it("checks native discovery when an obsolete saved port responds with 404", async () => {
+  const native = vi.fn(async () => ({ port: 4321, token: "z".repeat(64) }));
+  vi.stubGlobal("chrome", { runtime: { sendNativeMessage: native },
+    storage: { local: { get: async () => ({}), set: vi.fn() } } });
+  vi.stubGlobal("fetch", vi.fn()
+    .mockResolvedValueOnce(Response.json({}, {status: 404}))
+    .mockResolvedValueOnce(Response.json(health)));
+  expect((await connectBridge({ ...settings, token: "old" })).state).toBe("connected");
+  expect(native).toHaveBeenCalledTimes(1);
+});
+
+it("preserves pairing on slow health checks", async () => {
+  vi.stubGlobal("chrome", { runtime: {} });
+  vi.stubGlobal("fetch", vi.fn().mockRejectedValueOnce(new Error("timeout"))
+    .mockResolvedValueOnce(Response.json({ ok: true })));
+  expect((await connectBridge({ ...settings, token: "saved" })).state).toBe("health_error");
+});

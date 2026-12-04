@@ -61,7 +61,7 @@ import {
   IconSync,
 } from "./icons.js";
 
-type BridgeConnectionState = "checking" | "connected" | "unreachable" | "unpaired";
+type BridgeConnectionState = "checking" | "connected" | "unreachable" | "unpaired" | "health_error";
 
 interface UiErrorState {
   code: AnalyzeErrorCode | "repo_needs_clone";
@@ -1207,6 +1207,15 @@ export const App: React.FC = () => {
               </div>
             )}
 
+            {connState === "health_error" && (
+              <div className="state-card">
+                <div className="state-title"><IconAlert size={14} /> Bridge 状态检查未完成</div>
+                <p className="state-desc">本地服务可访问，请重试连接。</p>
+                <button className="btn" type="button" onClick={() => settings && void checkBridge(settings)}>
+                  <IconSync size={12} /> 重新连接
+                </button>
+              </div>
+            )}
             {connState === "unpaired" && (
               <div className="state-card">
                 <div className="state-title">

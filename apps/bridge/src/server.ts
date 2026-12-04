@@ -96,6 +96,7 @@ interface RunRecord {
 export interface BridgeServerOptions {
   port?: number;
   token?: string;
+  nativeToken?: string;
   config?: BridgeConfigFile;
   allowedOrigins?: string[];
   transportFactory?: AcpTransportFactory;
@@ -273,6 +274,7 @@ export async function startBridgeServer(
     const auth = validateRequestSecurity(req, {
       port: activePort,
       token,
+      nativeToken: options.nativeToken,
       allowedOrigins: options.allowedOrigins,
     });
     if (!auth.ok) {

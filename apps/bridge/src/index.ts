@@ -1,10 +1,12 @@
+import { randomBytes } from "node:crypto";
 import { registerNativePairing } from "./native-pairing.js";
 import { getAdvisorHomeDir, getConfigPath, getTokenPath } from "./config.js";
 import { startBridgeServer } from "./server.js";
 
 async function main() {
-  const handle = await startBridgeServer();
-  await registerNativePairing(getAdvisorHomeDir(), handle.port).catch((err) => {
+  const nativeToken = randomBytes(32).toString("hex");
+  const handle = await startBridgeServer({ nativeToken });
+  const stopPairing = await registerNativePairing(getAdvisorHomeDir(), handle.port, nativeToken).catch((err) => {
     console.warn("Automatic pairing unavailable; manual pairing is available in settings.", err.message);
   });
   console.log("");
@@ -21,6 +23,7 @@ async function main() {
 
   const shutdown = async () => {
     console.log("\nShutting down ACP Bridge...");
+    await stopPairing?.();
     await handle.close();
     process.exit(0);
   };

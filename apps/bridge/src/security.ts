@@ -5,6 +5,7 @@ import { FIXED_EXTENSION_ID } from "@issue-advisor/shared";
 export interface SecurityOptions {
   port: number;
   token: string;
+  nativeToken?: string;
   allowedOrigins?: string[];
 }
 
@@ -84,7 +85,8 @@ export function validateRequestSecurity(
   }
 
   const provided = authHeader.slice("Bearer ".length).trim();
-  if (!timingSafeTokenEqual(opts.token, provided)) {
+  if (!timingSafeTokenEqual(opts.token, provided) &&
+      !(opts.nativeToken && timingSafeTokenEqual(opts.nativeToken, provided))) {
     return {
       ok: false,
       statusCode: 401,
