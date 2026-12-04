@@ -924,7 +924,7 @@ button.step-num.checked {
 .settings-error { color: var(--danger-fg); background: var(--danger-subtle); }
 
 /* Agent settings in the narrow extension panel */
-.settings-page { display: flex; flex-direction: column; flex: 1; min-height: 0; background: var(--bg-subtle); }
+.settings-page { color-scheme: light dark; display: flex; flex-direction: column; flex: 1; min-height: 0; background: var(--bg-subtle); }
 .settings-scroll { gap: 16px; padding: 18px 14px; }
 .settings-heading, .settings-footer-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .settings-heading h1 { font-size: 21px; line-height: 1.25; margin: 0; letter-spacing: -.02em; }
@@ -958,7 +958,7 @@ button.step-num.checked {
 .settings-disclosure > summary svg { color: var(--fg-muted); }
 .disclosure-meta { margin-left: auto; font-weight: normal; }
 .settings-disclosure > summary > svg:last-child { margin-left: auto; }
-.settings-disclosure .disclosure-meta + svg { margin-left: 0; }
+.settings-disclosure > summary > .disclosure-meta + svg:last-child { margin-left: 0; }
 .settings-disclosure[open] > summary > svg:last-child { transform: rotate(90deg); }
 .settings-disclosure > .settings-form { border-top: 1px solid var(--border-muted); padding: 12px; }
 .download-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
