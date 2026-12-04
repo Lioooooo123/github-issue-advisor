@@ -67,7 +67,7 @@ pnpm dev:bridge
 1. 打开 `chrome://extensions/`，开启右上角 **开发者模式**。
 2. 点击 **加载已解压的扩展程序**，选择 `apps/extension/.output/chrome-mv3`。
 3. 打开任意 GitHub Issue 页面（`https://github.com/<owner>/<repo>/issues/<number>`），点击页面内的 **「生成处理建议」** 按钮（或点击工具栏插件图标）。
-4. 点击面板右上角设置图标，粘贴 `~/.issue-advisor/token` 中的配对 Token，点击 **「保存并测试连接」** 即可开始使用。
+4. 点击面板右上角设置图标，粘贴 `~/.issue-advisor/token` 中的配对 Token，点击 **「测试并保存」** 即可开始使用。
 
 ## 配置文件 (`~/.issue-advisor/config.json`)
 

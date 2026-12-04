@@ -26,7 +26,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [token, setToken] = useState(settings.token);
   const [selectedAgentId, setSelectedAgentId] = useState(health?.selectedAgentId ?? "");
   const [testing, setTesting] = useState(false);
-  const [statusMsg, setStatusMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [statusMsg, setStatusMsg] = useState<{ kind: "ok" | "err"; text: string; field?: "url" | "token" } | null>(null);
   const [liveHealth, setLiveHealth] = useState<BridgeHealth | null>(health);
 
   const [probing, setProbing] = useState(false);
@@ -104,8 +104,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setTesting(false);
       setStatusMsg({
         kind: "err",
+        field: "url",
         text: "Bridge 地址必须为 http://127.0.0.1:<端口>（不支持 localhost 或其他主机）",
       });
+      return;
+    }
+
+    if (!cleanedToken) {
+      setTesting(false);
+      setStatusMsg({ kind: "err", field: "token", text: "请输入配对 Token 后再测试连接。" });
       return;
     }
 
@@ -159,14 +166,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         text: `连接成功（Bridge v${nextHealth.version} · Agent: ${finalAgentId}${optSummary ? ` · ${optSummary}` : ""}）`,
       });
     } catch (err) {
-      const nextSettings: ExtensionSettings = {
-        ...settings,
-        bridgeUrl: cleanedUrl,
-        token: cleanedToken,
-      };
-      onSaved(nextSettings, null);
       if (err instanceof BridgeHttpError && err.status === 401) {
-        setStatusMsg({ kind: "err", text: "配对 Token 无效，请核对 ~/.issue-advisor/token" });
+        setStatusMsg({ kind: "err", field: "token", text: "Token 验证失败。请从 ~/.issue-advisor/token 重新复制后再试。" });
       } else if (err instanceof BridgeHttpError && err.status === 403) {
         setStatusMsg({ kind: "err", text: "请求被 Bridge 安全校验拒绝（检查 Host/扩展 ID）" });
       } else {
@@ -191,29 +192,53 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <span className="section-title">Bridge 与 ACP 设置</span>
       </div>
 
-      <div className="card settings-form">
+      <form className="card settings-form"
+        onChange={() => setStatusMsg(null)}
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!testing) void handleTestAndSave();
+        }}
+      >
         <div className="field">
           <label htmlFor="bridge-url">1. Bridge 地址</label>
           <input
             id="bridge-url"
+            aria-invalid={statusMsg?.field === "url" || undefined}
+            aria-describedby={statusMsg?.field === "url" ? "bridge-url-error" : "bridge-url-hint"}
+            readOnly={testing}
             type="text"
             value={bridgeUrl}
             onChange={(e) => setBridgeUrl(e.target.value)}
             placeholder="http://127.0.0.1:4319"
           />
-          <span className="field-hint">仅允许连接本机 127.0.0.1</span>
+          {statusMsg?.field === "url" ? (
+            <span id="bridge-url-error" className="field-hint" role="alert" style={{ color: "var(--danger-fg)" }}>
+              {statusMsg.text}
+            </span>
+          ) : (
+            <span id="bridge-url-hint" className="field-hint">仅允许连接本机 127.0.0.1</span>
+          )}
         </div>
 
         <div className="field">
           <label htmlFor="bridge-token">2. 配对 Token</label>
           <input
             id="bridge-token"
+            aria-invalid={statusMsg?.field === "token" || undefined}
+            aria-describedby={statusMsg?.field === "token" ? "bridge-token-error" : "bridge-token-hint"}
+            readOnly={testing}
             type="password"
             value={token}
             onChange={(e) => setToken(e.target.value)}
             placeholder="粘贴终端打印或 ~/.issue-advisor/token 中的 Token"
           />
-          <span className="field-hint">首次启动 Bridge 会在终端打印并保存到 ~/.issue-advisor/token</span>
+          {statusMsg?.field === "token" ? (
+            <span id="bridge-token-error" className="field-hint" role="alert" style={{ color: "var(--danger-fg)" }}>
+              {statusMsg.text}
+            </span>
+          ) : (
+            <span id="bridge-token-hint" className="field-hint">首次启动 Bridge 会在终端打印并保存到 ~/.issue-advisor/token</span>
+          )}
         </div>
 
         <div className="field">
@@ -323,16 +348,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <button
             className="btn btn-primary"
-            type="button"
+            type="submit"
             disabled={testing}
-            onClick={() => void handleTestAndSave()}
           >
-            <IconSync size={12} /> {testing ? "测试中..." : "保存并测试连接"}
+            <IconSync size={12} /> {testing ? "测试中..." : "测试并保存"}
           </button>
         </div>
 
-        {statusMsg && (
+        {statusMsg && !statusMsg.field && (
           <div
+            role={statusMsg.kind === "ok" ? "status" : "alert"}
             style={{
               fontSize: 12,
               color: statusMsg.kind === "ok" ? "var(--success-fg)" : "var(--danger-fg)",
@@ -345,7 +370,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <span>{statusMsg.text}</span>
           </div>
         )}
-      </div>
+      </form>
 
       {liveHealth && (
         <div className="card settings-form">
