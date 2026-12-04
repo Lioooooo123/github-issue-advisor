@@ -157,6 +157,7 @@ export const App: React.FC = () => {
   const [openSnippets, setOpenSnippets] = useState<Record<string, CodeRef | null>>({});
   const [versionMenuOpen, setVersionMenuOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [restoringInitialIssue, setRestoringInitialIssue] = useState(true);
   const [historyMenuOpen, setHistoryMenuOpen] = useState(false);
   const [recentIssues, setRecentIssues] = useState<RecentIssueSummary[]>([]);
 
@@ -673,7 +674,9 @@ export const App: React.FC = () => {
           });
         }
       }
-    })();
+    })().finally(() => {
+      if (mounted) setRestoringInitialIssue(false);
+    });
 
     return () => {
       mounted = false;
@@ -960,6 +963,7 @@ export const App: React.FC = () => {
             className="icon-btn"
             type="button"
             title="最近分析记录"
+            disabled={restoringInitialIssue || !settings}
             onClick={() => void handleOpenHistoryMenu()}
           >
             <IconHistory size={15} />
