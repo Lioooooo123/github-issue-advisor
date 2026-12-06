@@ -92,7 +92,7 @@ async function runCliTurn(params: RunPromptParams): Promise<ReturnType<typeof pa
         if (grouped) process.kill(-child.pid, "SIGKILL");
         else child.kill("SIGKILL");
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") reject(error);
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH" && finish()) reject(error);
       }
     };
     const cancel = () => stop(new AnalysisError("analysis_cancelled", "分析已取消"));

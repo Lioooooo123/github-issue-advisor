@@ -1504,8 +1504,8 @@ export const App: React.FC = () => {
             {currentVersion && session && (
               <>
                 {effectiveVersionIdx < latestVersionIdx && (
-                  <div className="change-banner">
-                    正在查看历史版本 v{currentVersion.version} ·{" "}
+                  <div className="change-banner" style={{ alignItems: "center" }}>
+                    <span>正在查看历史版本 v{currentVersion.version}</span>
                     <button type="button" className="btn btn-xs" onClick={() => setViewingVersionIdx(latestVersionIdx)}>
                       回到最新 v{session.versions[latestVersionIdx]!.version}
                     </button>

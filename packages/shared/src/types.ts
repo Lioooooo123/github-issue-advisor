@@ -80,7 +80,7 @@ export const AnalysisStepSchema = z.object({
   codeRefs: defaultList(CodeRefSchema),
   change: z.preprocess(nullToDefault, z.enum(["unchanged", "modified", "added"]).optional()),
   previousText: z.string().nullable().optional(),
-  reason: z.preprocess(value => value === null ? "" : value, z.string().nullable().optional()),
+  reason: z.string().nullable().optional(),
 });
 export type AnalysisStep = z.infer<typeof AnalysisStepSchema>;
 
