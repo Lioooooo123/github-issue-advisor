@@ -10,6 +10,11 @@ export class BridgeStreamError extends Error {
 
 type EventHandler = (event: AnalyzeSseEvent, snapshot?: IssueSnapshot) => void;
 
+function ignoreRecoveryFailure(error: unknown) {
+  if (error instanceof BridgeHttpError && [401, 403].includes(error.status)) throw error;
+  return null;
+}
+
 export async function watchRunStream(options: {
   bridgeUrl: string;
   token: string;
@@ -40,11 +45,11 @@ export async function watchRunStream(options: {
     }
   } else {
     // The run may finish between the status lookup and the stream request.
-    await attach().catch(() => {});
+    await attach().catch(ignoreRecoveryFailure);
   }
   if (terminal || signal.aborted) return;
 
-  const latest = await fetchLatestRun(bridgeUrl, token, issueKey).catch(() => null);
+  const latest = await fetchLatestRun(bridgeUrl, token, issueKey).catch(ignoreRecoveryFailure);
   if (signal.aborted) return;
   if (latest?.found && (!runId || latest.runId === runId)) {
     runId = latest.runId ?? runId;
@@ -57,7 +62,7 @@ export async function watchRunStream(options: {
       return;
     }
     if (latest.status === "running" && options.start) {
-      await attach().catch(() => {});
+      await attach().catch(ignoreRecoveryFailure);
       if (terminal || signal.aborted) return;
     }
   }

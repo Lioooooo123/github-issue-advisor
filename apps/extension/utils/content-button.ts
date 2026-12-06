@@ -2,6 +2,25 @@ import { parseGitHubIssueUrl } from "@issue-advisor/shared";
 
 export const TRIGGER_BUTTON_ID = "github-issue-advisor-acp-trigger";
 
+const headerButtonStyle = [
+  "display: inline-flex",
+  "align-items: center",
+  "gap: 6px",
+  "height: 28px",
+  "padding: 0 10px",
+  "border-radius: 6px",
+  "border: 1px solid rgba(31, 136, 61, 0.45)",
+  "background: #1f883d",
+  "color: #ffffff",
+  "font-size: 12px",
+  "font-weight: 600",
+  "line-height: 1",
+  "cursor: pointer",
+  "font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+  "white-space: nowrap",
+  "box-shadow: 0 1px 0 rgba(31,35,40,0.1)",
+].join(";");
+
 export interface SyncButtonDeps {
   doc: Document;
   getHref: () => string;
@@ -23,24 +42,7 @@ export function createButtonSynchronizer(deps: SyncButtonDeps) {
     btn.id = TRIGGER_BUTTON_ID;
     btn.type = "button";
     btn.setAttribute("data-issue-advisor-trigger", "true");
-    btn.style.cssText = [
-      "display: inline-flex",
-      "align-items: center",
-      "gap: 6px",
-      "height: 28px",
-      "padding: 0 10px",
-      "border-radius: 6px",
-      "border: 1px solid rgba(31, 136, 61, 0.45)",
-      "background: #1f883d",
-      "color: #ffffff",
-      "font-size: 12px",
-      "font-weight: 600",
-      "line-height: 1",
-      "cursor: pointer",
-      "font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
-      "white-space: nowrap",
-      "box-shadow: 0 1px 0 rgba(31,35,40,0.1)",
-    ].join(";");
+    btn.style.cssText = headerButtonStyle;
 
     const svgNs = "http://www.w3.org/2000/svg";
     const svg = deps.doc.createElementNS(svgNs, "svg");
@@ -97,7 +99,17 @@ export function createButtonSynchronizer(deps: SyncButtonDeps) {
       return;
     }
 
-    if (!forceRefresh && lastHref === href && deps.doc.getElementById(TRIGGER_BUTTON_ID)) {
+    const existing = deps.doc.getElementById(TRIGGER_BUTTON_ID);
+    if (!forceRefresh && lastHref === href && existing) {
+      if (existing.dataset.floating === "true") {
+        const { container, floating } = findMountContainer();
+        if (!floating) {
+          existing.dataset.floating = "false";
+          existing.style.cssText = headerButtonStyle;
+          if ("moveBefore" in container && typeof container.moveBefore === "function") container.moveBefore(existing, container.firstChild);
+          else container.prepend(existing);
+        }
+      }
       return;
     }
 
@@ -114,6 +126,7 @@ export function createButtonSynchronizer(deps: SyncButtonDeps) {
     removeExistingButtons();
     const btn = createButton(versionCount);
     const { container, floating } = findMountContainer();
+    btn.dataset.floating = String(floating);
     if (floating) {
       btn.style.position = "fixed";
       btn.style.right = "20px";

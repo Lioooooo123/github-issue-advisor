@@ -48,7 +48,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [selectedAgentId, setSelectedAgentId] = useState(health?.selectedAgentId ?? "");
   const [reviewing, setReviewing] = useState(false);
   const [connectionOpen, setConnectionOpen] = useState(!health);
-  const [checkingInstalls, setCheckingInstalls] = useState(false);
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  const [checking, setChecking] = useState<"install" | "config" | null>(null);
+  const [configFeedback, setConfigFeedback] = useState("");
   const [installFeedback, setInstallFeedback] = useState("");
   const [connectionFailed, setConnectionFailed] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -158,25 +164,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const upToDate = !!liveHealth && !connectionFailed && paired && !agentChanged && !connectionOpen && statusMsg?.kind !== "err";
 
-  const checkInstalls = async () => {
-    setCheckingInstalls(true);
-    setInstallFeedback("");
+  const refreshHealth = async (section: "install" | "config") => {
+    const setFeedback = section === "install" ? setInstallFeedback : setConfigFeedback;
+    setChecking(section);
+    setFeedback("");
     try {
       const actual = await fetchBridgeHealth(settings.bridgeUrl, settings.token);
+      if (!mountedRef.current) return;
       setConnectionFailed(false);
       setLiveHealth(actual);
       onHealthRead(actual);
       const count = actual.agents.filter(agent => agent.available).length;
-      setInstallFeedback(count ? `检测到 ${count} 个可用 Agent，可在上方选择。` : "尚未检测到 Agent。请确认安装命令在 Bridge 的 PATH 中可用。");
+      if (section === "config") setFeedback(`已刷新配置 · ${count} 个可用 Agent`);
+      else setFeedback(count ? `检测到 ${count} 个可用 Agent，可在上方选择。` : "尚未检测到 Agent。请确认安装命令在 Bridge 的 PATH 中可用。");
     } catch {
-      setInstallFeedback("检测失败。请确认 Bridge 已连接，再重新检测。");
+      if (mountedRef.current) setFeedback("检测失败。请确认 Bridge 已连接，再重新检测。");
     } finally {
-      setCheckingInstalls(false);
+      if (mountedRef.current) setChecking(null);
     }
   };
 
   const handleTestAndSave = async () => {
-    if (testing || checkingInstalls || cannotApply) return;
+    if (testing || checking !== null || cannotApply) return;
     if (upToDate) return;
     if (agentChanged && !reviewing) {
       setReviewing(true);
@@ -209,6 +218,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     let phase: "connect" | "update" | "verify" | "local" = "connect";
     try {
       let nextHealth = await fetchBridgeHealth(cleanedUrl, cleanedToken);
+      if (!mountedRef.current) return;
       setConnectionFailed(false);
       if (agentChanged) {
         if (!nextHealth.agents.some(agent => agent.id === effectiveAgentId && agent.available)) {
@@ -217,8 +227,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         }
         phase = "update";
         await updateSelectedAgent(cleanedUrl, cleanedToken, effectiveAgentId, draftSessionOptions);
+        if (!mountedRef.current) return;
         phase = "verify";
         nextHealth = await fetchBridgeHealth(cleanedUrl, cleanedToken);
+        if (!mountedRef.current) return;
         setLiveHealth(nextHealth);
         onHealthRead(nextHealth);
         if (nextHealth.selectedAgentId !== effectiveAgentId ||
@@ -229,6 +241,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
       phase = "local";
       await onSaved({ ...settings, bridgeUrl: cleanedUrl, token: cleanedToken }, nextHealth);
+      if (!mountedRef.current) return;
       if (!paired) otherAgentDrafts.current.clear();
       setConnectionOpen(false);
       setSelectedAgentId(nextHealth.selectedAgentId);
@@ -238,6 +251,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         ? `已核对并保存。下次分析使用 ${pendingSummary}。`
         : `连接成功 · ${nextHealth.selectedAgentId}` });
     } catch (err) {
+      if (!mountedRef.current) return;
       if (phase === "connect" || phase === "verify" || (err instanceof BridgeHttpError && [401, 403].includes(err.status))) {
         setConnectionFailed(true);
       }
@@ -258,8 +272,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         });
       }
     } finally {
-      setTesting(false);
-      setReviewing(false);
+      if (mountedRef.current) {
+        setTesting(false);
+        setReviewing(false);
+      }
     }
   };
 
@@ -513,9 +529,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               })}
               {paired && liveHealth && (
                 <div>
-                  <button type="button" className="btn btn-xs" disabled={checkingInstalls || testing}
-                    onClick={() => void checkInstalls()}>
-                    <IconSync size={11} /> {checkingInstalls ? "正在检测…" : "安装后重新检测"}
+                  <button type="button" className="btn btn-xs" disabled={checking !== null || testing}
+                    onClick={() => void refreshHealth("install")}>
+                    <IconSync size={11} /> {checking === "install" ? "正在检测…" : "安装后重新检测"}
                   </button>
                   <div role="status" className="field-hint">{installFeedback}</div>
                 </div>
@@ -538,11 +554,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <div className="code-box">{liveHealth.logPath}</div>
                   </div>
                 )}
-                <button type="button" className="btn btn-xs" disabled={!paired || checkingInstalls || testing}
-                  onClick={() => void checkInstalls()}>
-                  <IconSync size={11} /> {checkingInstalls ? "正在检测…" : "重新检测配置"}
+                <button type="button" className="btn btn-xs" disabled={!paired || checking !== null || testing}
+                  onClick={() => void refreshHealth("config")}>
+                  <IconSync size={11} /> {checking === "config" ? "正在检测…" : "重新检测配置"}
                 </button>
-                <div role="status" className="field-hint">{installFeedback}</div>
+                <div role="status" className="field-hint">{configFeedback}</div>
 
                 <div className="field">
                   <label>GitHub CLI (gh) 状态</label>
@@ -610,7 +626,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           )}
           <button className="btn btn-primary settings-submit" type="submit" form="advisor-settings"
-            disabled={testing || checkingInstalls || cannotApply}>
+            disabled={testing || checking !== null || cannotApply}>
             {reviewing ? <IconCheck /> : <IconChevronRight />}
             {testing ? "正在核对…" : reviewing ? "确认应用" : agentChanged ? "核对变更" : "测试并保存"}
           </button>

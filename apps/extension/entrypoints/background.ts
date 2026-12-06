@@ -35,6 +35,7 @@ export default defineBackground(() => {
         chrome.runtime
           .sendMessage({
             type: "SIDEPANEL_TRIGGER_ANALYZE",
+            windowId: sender.tab?.windowId,
             tabId,
             issueUrl,
           })

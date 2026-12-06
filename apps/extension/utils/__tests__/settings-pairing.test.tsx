@@ -123,6 +123,8 @@ it("opens installation help when no agents are available and shows newly detecte
     expect(host.querySelector<HTMLInputElement>('input[value="codex-cli"]')?.checked).toBe(true);
     expect(host.textContent).toContain("已检测到所需 CLI 参数");
     await act(async () => button("重新检测配置").click());
+    expect(button("重新检测配置").closest("details")?.querySelector('[role="status"]')?.textContent).toBe("已刷新配置 · 1 个可用 Agent");
+    expect(button("安装后重新检测").closest("details")?.textContent).not.toContain("已刷新配置");
     expect(readHealth).toHaveBeenLastCalledWith(expect.objectContaining({scanRoots: ["/new-root"], ghAvailable: false}));
     expect(host.textContent).toContain("/new-root");
   } finally {
@@ -269,4 +271,29 @@ it("keeps model drafts while comparing agents and applies only the reviewed choi
     host.remove();
     vi.unstubAllGlobals();
   }
+});
+
+it.each(["refresh", "save"])("ignores a pending %s after Settings unmounts", async action => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  let finish!: (response: Response) => void;
+  vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(resolve => { finish = resolve; })));
+  const onSaved = vi.fn();
+  const onHealthRead = vi.fn();
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const health = { ok: true, version: "1", selectedAgentId: "a", agents: [], configPath: "",
+    ghAvailable: true, agentSessionOptions: {}, scanRoots: [], repoOverrides: {} };
+  try {
+    await act(async () => root.render(<SettingsView settings={{
+      bridgeUrl: "http://127.0.0.1:4319", token: "test", preferredLocalPaths: {},
+    }} health={action === "save" ? null : health} onSaved={onSaved} onHealthRead={onHealthRead} onBack={() => {}} />));
+    const button = action === "save" ? host.querySelector<HTMLButtonElement>("button[type=submit]")
+      : Array.from(host.querySelectorAll("button")).find(b => b.textContent?.includes("重新检测配置"));
+    await act(async () => button!.click());
+    await act(async () => root.unmount());
+    await act(async () => finish(Response.json(health)));
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(onHealthRead).not.toHaveBeenCalled();
+  } finally { host.remove(); vi.unstubAllGlobals(); }
 });

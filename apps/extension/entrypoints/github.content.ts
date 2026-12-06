@@ -29,12 +29,13 @@ export default defineContentScript({
     const syncAfterMutation = () => {
       queued = false;
       const parsed = parseGitHubIssueUrl(window.location.href);
+      const button = document.getElementById(TRIGGER_BUTTON_ID);
       if (!parsed) {
-        if (document.getElementById(TRIGGER_BUTTON_ID)) syncer.removeExistingButtons();
+        if (button) syncer.removeExistingButtons();
         return;
       }
       if (
-        !document.getElementById(TRIGGER_BUTTON_ID) ||
+        !button || button.dataset.floating === "true" ||
         syncer.getLastHref() !== window.location.href
       ) {
         void syncer.syncButton();

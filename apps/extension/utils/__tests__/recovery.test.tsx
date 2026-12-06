@@ -303,3 +303,257 @@ it("keeps progress strip pinned outside main-scroll and shows updating label dur
     await act(async () => root.unmount());
   }
 });
+
+function panelFixture(data: Record<string, unknown> = {}) {
+  const storage = browser(data);
+  const connect = vi.spyOn(connection, "connectBridge")
+    .mockResolvedValue({ settings: cfg, health, state: "connected" });
+  vi.spyOn(api, "resolveRepo").mockResolvedValue({ status: "not_found", candidates: [] });
+  vi.spyOn(api, "fetchLatestRun").mockResolvedValue({ found: false });
+  const snapshot = vi.spyOn(api, "fetchIssueFromBridge").mockResolvedValue(issue);
+  const stream = vi.spyOn(api, "analyzeIssueStream").mockImplementation(async (_, __, request, handle) => {
+    handle({ type: "result", ...version(1), runId: "new", elapsedMs: 1, supplement: request.supplement ?? null });
+  });
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const mount = () => act(async () => root.render(<App />));
+  const unmount = () => act(async () => root.unmount());
+  const trigger = (url: string, windowId = 7) => act(async () => {
+    storage.addListener.mock.lastCall![0]({ type: "SIDEPANEL_TRIGGER_ANALYZE", issueUrl: url, tabId: 1, windowId });
+  });
+  const click = (label: string) => act(async () => {
+    const button = Array.from(host.querySelectorAll("button")).find(b => b.textContent?.trim() === label || b.title === label);
+    expect(button, label).toBeDefined();
+    button!.click();
+  });
+  return { connect, snapshot, stream, storage, host, mount, unmount, trigger, click };
+}
+
+it.each(["snapshot", "stream"] as const)("repairs a rotated token at %s and retries with the new credentials once", async stage => {
+  const panel = panelFixture();
+  panel.connect.mockResolvedValueOnce({ settings: cfg, health, state: "connected" })
+    .mockResolvedValue({ settings: { ...cfg, token: "fresh" }, health, state: "connected" });
+  panel[stage].mockRejectedValueOnce(new api.BridgeHttpError(401, "unauthorized", "expired"));
+  try {
+    await panel.mount();
+    await panel.click("生成处理建议");
+    expect(panel.connect).toHaveBeenCalledTimes(2);
+    expect(panel[stage].mock.calls.map(args => args[1])).toEqual(["test", "fresh"]);
+    expect(panel.host.querySelector(".summary-text")?.textContent).toBe("summary 1");
+  } finally { await panel.unmount(); }
+});
+
+it("handles a page trigger only in its window, leaves Settings, and wakes an offline Bridge", async () => {
+  const panel = panelFixture();
+  panel.connect.mockResolvedValueOnce({ settings: cfg, health: null, state: "unreachable" });
+  try {
+    await panel.mount();
+    await panel.click("设置");
+    await panel.trigger(issue.url, 99);
+    expect(panel.host.querySelector(".settings-page")).toBeTruthy();
+    expect(panel.connect).toHaveBeenCalledTimes(1);
+    await panel.trigger(issue.url);
+    expect(panel.host.querySelector(".settings-page")).toBeNull();
+    expect(panel.connect).toHaveBeenCalledTimes(2);
+    expect(panel.stream).toHaveBeenCalledOnce();
+    expect(panel.host.querySelector(".summary-text")).toBeTruthy();
+  } finally { await panel.unmount(); }
+});
+
+it("restores each issue draft, discards its submitted draft, and clears clipboard errors on navigation", async () => {
+  const second = { ...issue, key: "a/b#2", number: 2, url: "https://github.com/a/b/issues/2" };
+  const panel = panelFixture({
+    [key]: {issueSnapshot: issue, versions: [version(1)]},
+    ["advisor:issue:" + second.key]: {issueSnapshot: second, versions: [version(2)]},
+  });
+  vi.spyOn(navigator, "clipboard", "get").mockReturnValue({
+    writeText: vi.fn().mockRejectedValue(new Error("denied")),
+  } as unknown as Clipboard);
+  const input = () => panel.host.querySelector("textarea")!;
+  const type = (value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input(), value);
+    input().dispatchEvent(new Event("input", {bubbles: true}));
+  });
+  try {
+    await panel.mount();
+    await type("draft A");
+    await panel.click("复制 Markdown");
+    expect(panel.host.textContent).toContain("复制失败");
+    await panel.trigger(second.url);
+    expect(input().value).toBe("");
+    expect(panel.host.textContent).not.toContain("复制失败");
+    await type("draft B");
+    await panel.trigger(issue.url);
+    expect(input().value).toBe("draft A");
+    await panel.click("更新建议");
+    await panel.trigger(second.url);
+    expect(input().value).toBe("draft B");
+    await panel.trigger(issue.url);
+    expect(input().value).toBe("");
+  } finally { await panel.unmount(); }
+});
+
+it("detects a newly active issue when reconnecting from a non-issue tab", async () => {
+  const panel = panelFixture();
+  panel.connect.mockResolvedValueOnce({ settings: cfg, health: null, state: "unreachable" });
+  vi.spyOn(chrome.tabs, "query").mockImplementationOnce(async () => [] as never);
+  try {
+    await panel.mount();
+    await panel.click("重新连接");
+    expect(panel.host.querySelector(".topbar-key")?.textContent).toBe(issue.key);
+  } finally { await panel.unmount(); }
+});
+
+it("persists rapid step toggles in order and recovers from a failed write", async () => {
+  const panel = panelFixture({ [key]: {issueSnapshot: issue, versions: [version(1)]} });
+  try {
+    await panel.mount();
+    const step = panel.host.querySelector<HTMLButtonElement>(".step-num")!;
+    await act(async () => { step.click(); step.click(); });
+    expect((await loadIssueSession(issue.key))?.completedStepIds).toEqual([]);
+    panel.storage.set.mockRejectedValueOnce(new Error("storage unavailable"));
+    await act(async () => step.click());
+    expect(panel.host.textContent).toContain("保存");
+    await act(async () => step.click());
+    expect((await loadIssueSession(issue.key))?.completedStepIds).toEqual(["s"]);
+  } finally { await panel.unmount(); }
+});
+
+it("stops after one repair and keeps a second 401 visible as an unpaired Bridge", async () => {
+  const panel = panelFixture();
+  panel.snapshot.mockRejectedValue(new api.BridgeHttpError(401, "unauthorized", "expired"));
+  try {
+    await panel.mount();
+    await panel.click("生成处理建议");
+    expect(panel.connect).toHaveBeenCalledTimes(2);
+    expect(panel.snapshot).toHaveBeenCalledTimes(2);
+    expect(panel.host.textContent).toContain("尚未完成配对");
+  } finally { await panel.unmount(); }
+});
+
+it("does not restart a cancelled analysis when re-pairing finishes", async () => {
+  const panel = panelFixture();
+  let finish!: () => void;
+  panel.connect.mockResolvedValueOnce({ settings: cfg, health, state: "connected" })
+    .mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({settings: cfg, health, state: "connected"});
+    }));
+  panel.stream.mockRejectedValueOnce(new api.BridgeHttpError(401, "unauthorized", "expired"));
+  vi.spyOn(api, "cancelAnalysis").mockResolvedValue();
+  try {
+    await panel.mount();
+    await panel.click("生成处理建议");
+    await panel.click("取消");
+    await act(async () => finish());
+    expect(panel.stream).toHaveBeenCalledTimes(1);
+    expect(panel.host.querySelector(".pinned-progress")).toBeNull();
+  } finally { await panel.unmount(); }
+});
+
+it("uses fresh credentials to recover the accepted run after the stream disconnects", async () => {
+  const panel = panelFixture();
+  panel.connect.mockResolvedValueOnce({settings: cfg, health, state: "connected"})
+    .mockResolvedValue({settings: {...cfg, token: "fresh"}, health, state: "connected"});
+  panel.stream.mockImplementationOnce(async (_, __, ___, handle) => {
+    handle({type: "run_started", issueKey: issue.key, runId: "accepted", agentId: "test", agentLabel: "Test"});
+    throw new TypeError("network");
+  });
+  vi.spyOn(api, "pingBridge").mockResolvedValue(false);
+  vi.mocked(api.fetchLatestRun).mockImplementation(async (_, token) => token === "fresh"
+    ? {found: true, runId: "accepted", status: "completed", result: {
+      ...version(1), supplement: null, runId: "accepted", issueSnapshot: issue, elapsedMs: 10,
+    }} : {found: false});
+  try {
+    await panel.mount();
+    await panel.click("生成处理建议");
+    expect(panel.stream).toHaveBeenCalledOnce();
+    expect(panel.host.querySelector(".summary-text")?.textContent).toBe("summary 1");
+  } finally { await panel.unmount(); }
+});
+
+it("cancels the clone for its original repo after switching issues", async () => {
+  const other = {...issue, owner: "c", repo: "d", key: "c/d#2", url: "https://github.com/c/d/issues/2", number: 2};
+  const panel = panelFixture({["advisor:issue:" + other.key]: {issueSnapshot: other, versions: [version(1)]}});
+  panel.stream.mockImplementationOnce(async (_, __, ___, handle) => {
+    handle({type: "error", code: "repo_not_found", message: "missing"});
+  });
+  vi.spyOn(api, "cloneRepoStream").mockImplementation(async (_, __, ___, ____, signal) => {
+    await new Promise<void>(resolve => signal!.addEventListener("abort", () => resolve()));
+    throw new DOMException("Aborted", "AbortError");
+  });
+  const cancel = vi.spyOn(api, "cancelRepoClone").mockResolvedValue();
+  try {
+    await panel.mount();
+    await panel.click("生成处理建议");
+    await panel.click("一键浅克隆并分析");
+    await panel.trigger(other.url);
+    expect(panel.host.querySelector(".topbar-key")?.textContent).toBe(other.key);
+    expect(panel.host.querySelector(".state-card")?.textContent).toContain("a/b");
+    await panel.click("取消克隆");
+    expect(cancel).toHaveBeenCalledWith(cfg.bridgeUrl, cfg.token, {owner: "a", repo: "b"});
+    expect(panel.stream).toHaveBeenCalledOnce();
+  } finally { await panel.unmount(); }
+});
+
+it("repairs an expired token returned by stream recovery after an interrupted response", async () => {
+  const panel = panelFixture();
+  panel.connect.mockResolvedValueOnce({settings: cfg, health, state: "connected"})
+    .mockResolvedValue({settings: {...cfg, token: "fresh"}, health, state: "connected"});
+  panel.stream.mockRejectedValueOnce(new TypeError("connection reset"));
+  vi.mocked(api.fetchLatestRun).mockResolvedValueOnce({found: false})
+    .mockRejectedValueOnce(new api.BridgeHttpError(401, "unauthorized", "expired"));
+  vi.spyOn(api, "pingBridge").mockResolvedValue(true);
+  try {
+    await panel.mount();
+    await panel.click("生成处理建议");
+    expect(panel.stream.mock.calls.map(call => call[1])).toEqual(["test", "fresh"]);
+    expect(panel.host.querySelector(".summary-text")).toBeTruthy();
+  } finally { await panel.unmount(); }
+});
+
+it("preserves expanded step details across Settings and closes the version menu", async () => {
+  const v = version(1);
+  const panel = panelFixture({ [key]: {issueSnapshot: issue, versions: [{
+    ...v, result: {...v.result, steps: [{...v.result.steps[0], change: "modified", previousText: "Before"}]},
+  }]} });
+  try {
+    await panel.mount();
+    await panel.click("查看调整前原文");
+    await panel.click("v1");
+    await panel.click("设置");
+    await panel.click("返回分析");
+    expect(panel.host.querySelector(".diff-prev-box")?.textContent).toBe("Before");
+    expect(panel.host.querySelector(".menu-popover")).toBeNull();
+  } finally { await panel.unmount(); }
+});
+
+it("restarts the copy feedback timer on repeated copy and clears it on unmount", async () => {
+  const panel = panelFixture({[key]: {issueSnapshot: issue, versions: [version(1)]}});
+  vi.spyOn(navigator, "clipboard", "get").mockReturnValue({
+    writeText: vi.fn().mockResolvedValue(undefined),
+  } as unknown as Clipboard);
+  vi.useFakeTimers();
+  try {
+    await panel.mount();
+    await panel.click("复制 Markdown");
+    await act(async () => vi.advanceTimersByTime(1000));
+    await panel.click("已复制");
+    await act(async () => vi.advanceTimersByTime(1000));
+    expect(panel.host.querySelector(".handoff-bar")?.textContent).toContain("已复制");
+    await panel.unmount();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
+});
+
+it("does not hide a forbidden issue request behind DOM fallback or re-pairing", async () => {
+  const panel = panelFixture();
+  panel.snapshot.mockRejectedValue(new api.BridgeHttpError(403, "forbidden", "Bridge rejected this origin"));
+  try {
+    await panel.mount();
+    await panel.click("生成处理建议");
+    expect(panel.stream).not.toHaveBeenCalled();
+    expect(panel.connect).toHaveBeenCalledTimes(1);
+    expect(panel.host.textContent).toContain("Bridge rejected this origin");
+  } finally { await panel.unmount(); }
+});

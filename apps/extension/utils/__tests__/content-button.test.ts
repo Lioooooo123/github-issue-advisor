@@ -44,3 +44,22 @@ describe("createButtonSynchronizer (M8)", () => {
     expect(buttons[0]?.textContent).toContain("v2");
   });
 });
+
+it("promotes a floating trigger when the issue header arrives", async () => {
+  document.body.replaceChildren();
+  const syncer = createButtonSynchronizer({
+    doc: document, getHref: () => "https://github.com/a/b/issues/1",
+    getCachedVersionCount: async () => 3, onTriggerClick() {},
+  });
+  await syncer.syncButton();
+  const button = document.getElementById(TRIGGER_BUTTON_ID)!;
+  expect(button.dataset.floating).toBe("true");
+  const header = document.createElement("div");
+  header.dataset.component = "PH_Actions";
+  document.body.append(header);
+  await syncer.syncButton();
+  expect(header.firstElementChild).toBe(button);
+  expect(button.dataset.floating).toBe("false");
+  expect(button.style.position).not.toBe("fixed");
+  expect(button.textContent).toContain("v3");
+});
