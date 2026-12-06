@@ -1,6 +1,6 @@
 import type { BridgeHealth, IssueSession } from "@issue-advisor/shared";
 import type { RecentIssueSummary } from "../../../utils/storage.js";
-import type { BridgeConnectionState, ParsedIssue } from "../session-state.js";
+import { getSelectedAgentName, type BridgeConnectionState, type ParsedIssue } from "../session-state.js";
 import { IconGear, IconHistory } from "../icons.js";
 
 interface Props {
@@ -10,6 +10,8 @@ interface Props {
   session: IssueSession | null;
   historyDisabled: boolean;
   historyMenuOpen: boolean;
+  settingsOpen: boolean;
+  settingsDisabled: boolean;
   recentIssues: RecentIssueSummary[];
   onSelectIssue: (url: string) => void;
   onDeleteIssue: (key: string) => void;
@@ -19,10 +21,22 @@ interface Props {
 
 export function TopBar({
   connState, health, parsedIssue, session, historyDisabled, historyMenuOpen,
+  settingsOpen, settingsDisabled,
   recentIssues, onSelectIssue, onDeleteIssue, onToggleHistory, onToggleSettings,
 }: Props) {
   const statusDotClass =
     connState === "connected" ? "ok" : connState === "checking" ? "warn" : "err";
+
+  const statusLabel =
+    connState === "connected"
+      ? `Bridge 已连接 · ${getSelectedAgentName(health)}`
+      : connState === "checking"
+        ? "正在连接本地 Bridge…"
+        : connState === "unpaired"
+          ? "Bridge 未配对 Token"
+          : connState === "health_error"
+            ? "Bridge 状态检查未完成"
+            : "Bridge 未连接";
 
   const activeIssueTitle =
     session?.issueSnapshot.title ||
@@ -31,18 +45,14 @@ export function TopBar({
     <header className="topbar">
       <span
         className={`status-dot ${statusDotClass}`}
-        title={
-          connState === "connected"
-            ? `Bridge 已连接 · ${health?.selectedAgentId}`
-            : connState === "unpaired"
-              ? "未配对 Token"
-              : "Bridge 未连接"
-        }
+        role="img"
+        aria-label={statusLabel}
+        title={statusLabel}
       />
       <div className="topbar-issue">
         {parsedIssue ? (
           <>
-            <span className="topbar-key">{parsedIssue.key}</span>
+            <span className="topbar-key" title={parsedIssue.key}>{parsedIssue.key}</span>
             <a
               className="topbar-title"
               href={session?.issueSnapshot.url ?? parsedIssue.canonicalUrl}
@@ -62,6 +72,7 @@ export function TopBar({
           className="icon-btn"
           type="button"
           title="最近分析记录"
+          aria-label="最近分析记录"
           disabled={historyDisabled}
           aria-haspopup="menu"
           aria-expanded={historyMenuOpen}
@@ -70,7 +81,7 @@ export function TopBar({
           <IconHistory size={15} />
         </button>
         {historyMenuOpen && (
-          <div role="menu" className="menu-popover top-anchor" style={{ minWidth: 240 }}>
+          <div role="menu" className="menu-popover top-anchor history-popover">
             <div
               style={{
                 padding: "4px 8px",
@@ -108,9 +119,12 @@ export function TopBar({
         )}
       </div>
       <button
-        className="icon-btn"
+        className={`icon-btn ${settingsOpen ? "is-active" : ""}`}
         type="button"
-        title="设置"
+        disabled={settingsDisabled}
+        aria-pressed={settingsOpen}
+        aria-label={settingsOpen ? "返回分析" : "设置"}
+        title={settingsOpen ? "返回分析" : "设置"}
         onClick={onToggleSettings}
       >
         <IconGear size={15} />

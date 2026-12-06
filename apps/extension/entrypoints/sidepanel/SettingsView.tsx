@@ -7,6 +7,7 @@ import {
   updateSelectedAgent,
 } from "../../utils/bridge-api.js";
 import type { ExtensionSettings } from "../../utils/storage.js";
+import { formatAgentLabel as displayName, getSelectedAgentName } from "./session-state.js";
 import { IconArrowLeft, IconCheck, IconExternalLink, IconShieldCheck, IconChevronRight, IconRepo, IconGear, IconSync } from "./icons.js";
 
 const agentDownloads = [
@@ -25,10 +26,7 @@ interface SettingsViewProps {
   onBack: () => void;
   onHealthRead: (actual: BridgeHealth) => void;
   onSaved: (nextSettings: ExtensionSettings, nextHealth: BridgeHealth) => void | Promise<void>;
-}
-
-function displayName(label: string) {
-  return label.replace(/\s*(?:\(ACP\)|（CLI 直连）)$/u, "");
+  onBusyChange?: (busy: boolean) => void;
 }
 
 function sameOptions(left: Record<string, string>, right: Record<string, string>) {
@@ -42,6 +40,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onBack,
   onHealthRead,
   onSaved,
+  onBusyChange,
 }) => {
   const [bridgeUrl, setBridgeUrl] = useState(settings.bridgeUrl);
   const [token, setToken] = useState(settings.token);
@@ -58,6 +57,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [installFeedback, setInstallFeedback] = useState("");
   const [connectionFailed, setConnectionFailed] = useState(false);
   const [testing, setTesting] = useState(false);
+  useEffect(() => {
+    onBusyChange?.(testing);
+    return () => onBusyChange?.(false);
+  }, [testing, onBusyChange]);
   const [statusMsg, setStatusMsg] = useState<{ kind: "ok" | "err"; text: string; field?: "url" | "token" } | null>(null);
   const [liveHealth, setLiveHealth] = useState<BridgeHealth | null>(health);
 
@@ -249,7 +252,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setDraftSessionOptions(nextHealth.agentSessionOptions?.[nextHealth.selectedAgentId] ?? {});
       setStatusMsg({ kind: "ok", text: agentChanged
         ? `已核对并保存。下次分析使用 ${pendingSummary}。`
-        : `连接成功 · ${nextHealth.selectedAgentId}` });
+        : `连接成功 · ${getSelectedAgentName(nextHealth)}` });
     } catch (err) {
       if (!mountedRef.current) return;
       if (phase === "connect" || phase === "verify" || (err instanceof BridgeHttpError && [401, 403].includes(err.status))) {
@@ -528,7 +531,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 );
               })}
               {paired && liveHealth && (
-                <div>
+                <div className="settings-action-group">
                   <button type="button" className="btn btn-xs" disabled={checking !== null || testing}
                     onClick={() => void refreshHealth("install")}>
                     <IconSync size={11} /> {checking === "install" ? "正在检测…" : "安装后重新检测"}
@@ -550,18 +553,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="code-box">{liveHealth.configPath}</div>
                 {liveHealth.logPath && (
                   <div className="field">
-                    <span>日志文件</span>
+                    <span className="field-label">日志文件</span>
                     <div className="code-box">{liveHealth.logPath}</div>
                   </div>
                 )}
-                <button type="button" className="btn btn-xs" disabled={!paired || checking !== null || testing}
-                  onClick={() => void refreshHealth("config")}>
-                  <IconSync size={11} /> {checking === "config" ? "正在检测…" : "重新检测配置"}
-                </button>
-                <div role="status" className="field-hint">{configFeedback}</div>
+                <div className="settings-action-group">
+                  <button type="button" className="btn btn-xs" disabled={!paired || checking !== null || testing}
+                    onClick={() => void refreshHealth("config")}>
+                    <IconSync size={11} /> {checking === "config" ? "正在检测…" : "重新检测配置"}
+                  </button>
+                  <div role="status" className="field-hint">{configFeedback}</div>
+                </div>
 
                 <div className="field">
-                  <label>GitHub CLI (gh) 状态</label>
+                  <span className="field-label">GitHub CLI (gh) 状态</span>
                   <span className="field-hint">
                     {liveHealth.ghAvailable
                       ? "已登录（优先使用 gh 拉取完整 Issue 正文、评论及私有仓库）"
@@ -570,7 +575,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
 
                 <div className="field">
-                  <label>扫描根目录 (scanRoots)</label>
+                  <span className="field-label">扫描根目录 (scanRoots)</span>
                   {liveHealth.scanRoots.length === 0 ? (
                     <span className="field-hint">
                       未配置扫描目录（默认会自动探测 ~/dev、~/repos、~/workspace、~/Projects 等常见目录，也可手动在 config.json 中添加，支持 ~ 路径）
@@ -581,7 +586,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
 
                 <div className="field">
-                  <label>手动仓库映射 (repoOverrides)</label>
+                  <span className="field-label">手动仓库映射 (repoOverrides)</span>
                   {Object.keys(liveHealth.repoOverrides).length === 0 ? (
                     <span className="field-hint">暂无手动映射</span>
                   ) : (

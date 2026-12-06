@@ -1,6 +1,7 @@
+import { useEffect, useRef, useState } from "react";
 import { LARGE_REPO_WARNING_KB, type BridgeHealth, type RepoResolveResponse } from "@issue-advisor/shared";
-import type { BridgeConnectionState, CloneState, ParsedIssue, UiErrorState } from "../session-state.js";
-import { IconAlert, IconCopy, IconGear, IconIssueOpened, IconRepo, IconSync } from "../icons.js";
+import { getSelectedAgentName, type BridgeConnectionState, type CloneState, type ParsedIssue, type UiErrorState } from "../session-state.js";
+import { IconAlert, IconCheck, IconCopy, IconGear, IconIssueOpened, IconRepo, IconSync } from "../icons.js";
 
 interface Props {
   connState: BridgeConnectionState;
@@ -28,8 +29,33 @@ export function StateCards({
   copiedCmdFlag, copyText, onCopyCommand, reconnect, onDetectTab, onSettings,
   handleCancelClone, handleCloneAndAnalyze, onRetry, onAnalyze,
 }: Props) {
+  const [copiedTrace, setCopiedTrace] = useState(false);
+  const copiedTraceTimer = useRef<number | undefined>(undefined);
+  const traceRunId = uiError?.runId;
+  useEffect(() => {
+    setCopiedTrace(false);
+    window.clearTimeout(copiedTraceTimer.current);
+  }, [traceRunId]);
+  useEffect(() => () => window.clearTimeout(copiedTraceTimer.current), []);
+
+  const handleCopyTrace = async (runId: string) => {
+    if (!await copyText(runId)) return;
+    setCopiedTrace(true);
+    window.clearTimeout(copiedTraceTimer.current);
+    copiedTraceTimer.current = window.setTimeout(() => setCopiedTrace(false), 1500);
+  };
+
   return (
     <>
+      {connState === "checking" && !hasSession && !progress && !cloning && (
+        <div className="state-card" role="status" aria-live="polite">
+          <div className="state-title">
+            <span className="pulse-dot" /> 正在连接本地 Bridge…
+          </div>
+          <p className="state-desc">正在检查本地服务状态与可用 Agent，请稍候。</p>
+        </div>
+      )}
+
       {connState === "unreachable" && (
         <div className="state-card">
           <div className="state-title">
@@ -62,9 +88,11 @@ export function StateCards({
         <div className="state-card">
           <div className="state-title"><IconAlert size={14} /> Bridge 状态检查未完成</div>
           <p className="state-desc">本地服务可访问，请重试连接。</p>
-          <button className="btn" type="button" onClick={() => void reconnect()}>
-            <IconSync size={12} /> 重新连接
-          </button>
+          <div className="state-actions">
+            <button className="btn" type="button" onClick={() => void reconnect()}>
+              <IconSync size={12} /> 重新连接
+            </button>
+          </div>
         </div>
       )}
       {connState === "unpaired" && (
@@ -132,6 +160,8 @@ export function StateCards({
             <IconAlert size={14} />
             {uiError.code === "repo_needs_clone"
               ? "本机未找到该仓库"
+              : uiError.code === "agent_not_found"
+                ? "未找到所选 Agent"
               : uiError.code === "agent_model_unavailable" ? "所选模型不可用"
               : uiError.code === "agent_auth_required"
                 ? "Agent 鉴权或额度受限"
@@ -147,9 +177,9 @@ export function StateCards({
           {uiError.runId && (
             <div className="trace-row">
               <code>Trace ID: {uiError.runId}</code>
-              <button type="button" className="btn btn-xs" aria-label="复制 Trace ID" title="复制 Trace ID"
-                onClick={() => void copyText(uiError.runId!)}>
-                <IconCopy size={12} />
+              <button type="button" className="btn btn-xs" aria-label="复制 Trace ID" title={copiedTrace ? "已复制 Trace ID" : "复制 Trace ID"}
+                onClick={() => void handleCopyTrace(uiError.runId!)}>
+                {copiedTrace ? <><IconCheck size={11} /> 已复制</> : <IconCopy size={12} />}
               </button>
             </div>
           )}
@@ -181,6 +211,23 @@ export function StateCards({
                   onClick={() => onRetry("issue_only")}
                 >
                   仅基于 Issue 分析
+                </button>
+              </>
+            ) : uiError.code === "agent_not_found" ? (
+              <>
+                <button
+                  className="btn btn-primary"
+                  type="button"
+                  onClick={onSettings}
+                >
+                  <IconGear size={12} /> 前往设置
+                </button>
+                <button
+                  className="btn"
+                  type="button"
+                  onClick={() => onRetry()}
+                >
+                  <IconSync size={12} /> 重试分析
                 </button>
               </>
             ) : (uiError.code === "readonly_unverified" || uiError.code === "agent_model_unavailable") ? (
@@ -224,7 +271,7 @@ export function StateCards({
               <IconIssueOpened size={14} /> 准备分析 {parsedIssue.key}
             </div>
             <p className="state-desc">
-              将通过 <strong>{health?.selectedAgentId}</strong> 读取 Issue 正文与近期评论，
+              将通过 <strong>{getSelectedAgentName(health)}</strong> 读取 Issue 正文与近期评论，
               {repoInfo?.status === "local_hit"
                 ? `并挂载本地仓库只读快照（${repoInfo.selectedPath}）。`
                 : repoInfo?.status === "cached_clone"

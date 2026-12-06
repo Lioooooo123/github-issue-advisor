@@ -22,6 +22,7 @@ interface Props {
   versionMenuOpen: boolean;
   setVersionMenuOpen: React.Dispatch<React.SetStateAction<boolean>>;
   progress: boolean;
+  canFollowUp: boolean;
   copiedMode: CopyMode | null;
   handleCopyExport: (mode: CopyMode) => void;
   handleToggleStepCompleted: (id: string) => void;
@@ -30,7 +31,7 @@ interface Props {
 
 export function AnalysisView({
   details, setDetails, session, currentVersion, effectiveVersionIdx, setViewingVersionIdx, versionMenuOpen,
-  setVersionMenuOpen, progress, copiedMode, handleCopyExport, handleToggleStepCompleted,
+  setVersionMenuOpen, progress, canFollowUp, copiedMode, handleCopyExport, handleToggleStepCompleted,
   handlePrefillQuestion,
 }: Props) {
   const latestVersionIdx = session.versions.length - 1;
@@ -58,24 +59,15 @@ export function AnalysisView({
         </div>
       )}
 
-      <div className="section-header" style={{ marginBottom: 0 }}>
+      <div className="section-header issue-title-row">
         <a
+          className="issue-title-link"
           href={session.issueSnapshot.url}
           target="_blank"
           rel="noreferrer"
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 4,
-            fontSize: 12,
-            fontWeight: 600,
-            minWidth: 0,
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            whiteSpace: "nowrap",
-          }}
+          title={`${session.issueSnapshot.title} (#${session.issueSnapshot.number})`}
         >
-          <span>
+          <span className="issue-title-text">
             {session.issueSnapshot.title} (#{session.issueSnapshot.number})
           </span>
           <IconExternalLink size={11} />
@@ -85,17 +77,21 @@ export function AnalysisView({
           <button
             className="btn btn-xs"
             type="button"
+            aria-label="切换分析版本"
+            aria-haspopup="menu"
+            aria-expanded={versionMenuOpen}
             onClick={() => setVersionMenuOpen((v) => !v)}
           >
             v{currentVersion.version}
             <IconChevronDown size={11} />
           </button>
           {versionMenuOpen && (
-            <div className="menu-popover top-anchor">
+            <div role="menu" className="menu-popover top-anchor">
               {session.versions.map((ver, idx) => (
                 <button
                   key={ver.version}
                   type="button"
+                  role="menuitem"
                   className={`menu-item ${ver.version === currentVersion.version ? "active" : ""}`}
                   onClick={() => {
                     setViewingVersionIdx(idx);
@@ -139,6 +135,9 @@ export function AnalysisView({
           const doneCount = currentVersion.result.steps.filter((s) =>
             completedSet.has(s.id),
           ).length;
+          const hasAnySnippet = currentVersion.result.steps.some((s) =>
+            s.codeRefs.some((r) => Boolean(r.snippet) && r.verified !== false),
+          );
           return (
             <div className="section-header">
               <span className="section-title">
@@ -149,7 +148,7 @@ export function AnalysisView({
                 ）
               </span>
               <span style={{ fontSize: 11, color: "var(--fg-subtle)" }}>
-                点击序号打卡 · 点击代码行就地预览
+                {hasAnySnippet ? "点击序号打卡 · 点击代码行就地预览" : "点击序号打卡"}
               </span>
             </div>
           );
@@ -177,10 +176,12 @@ export function AnalysisView({
                   <button
                     type="button"
                     className={`step-num ${isDone ? "checked" : ""}`}
+                    aria-pressed={isDone}
+                    aria-label={`第 ${idx + 1} 步已完成`}
                     title={isDone ? "取消完成标记" : "标记此步骤已完成"}
                     onClick={() => void handleToggleStepCompleted(step.id)}
                   >
-                    {isDone ? <IconCheck size={10} /> : idx + 1}
+                    {isDone ? <IconCheck size={12} /> : idx + 1}
                   </button>
                   <div className="step-body">
                     <InlineMarkdown text={step.text} />
@@ -412,7 +413,8 @@ export function AnalysisView({
                         <button
                           type="button"
                           className="btn btn-xs"
-                          disabled={Boolean(progress)}
+                          disabled={Boolean(progress) || !canFollowUp}
+                          title={!canFollowUp ? "连接本地 Bridge 后可补充背景" : undefined}
                           onClick={() => handlePrefillQuestion(q.question)}
                         >
                           <IconReply size={11} /> 补充这条
@@ -433,6 +435,7 @@ export function AnalysisView({
                   <button
                     type="button"
                     className="resolved-toggle"
+                    aria-expanded={resolvedExpanded}
                     onClick={() => setDetails(prev => ({ ...prev, resolvedExpanded: !prev.resolvedExpanded }))}
                   >
                     {resolvedExpanded ? (

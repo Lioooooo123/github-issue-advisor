@@ -1,5 +1,5 @@
 import type {
-  AnalysisResult, AnalyzeErrorCode, IssueSession, IssueSnapshot, PresearchCandidate, RepoContext,
+  AnalysisResult, AnalyzeErrorCode, BridgeHealth, IssueSession, IssueSnapshot, PresearchCandidate, RepoContext,
   parseGitHubIssueUrl,
 } from "@issue-advisor/shared";
 import type { ExtensionSettings } from "../../utils/storage.js";
@@ -42,6 +42,16 @@ export interface RunAnalysisOptions {
   repoModePreference?: "auto" | "issue_only";
   selectedLocalPath?: string;
   forceFreshSnapshot?: boolean;
+}
+
+export function formatAgentLabel(label: string): string {
+  return label.replace(/\s*(?:\(ACP\)|（CLI 直连）)$/u, "");
+}
+
+export function getSelectedAgentName(health: BridgeHealth | null): string {
+  if (!health) return "";
+  const match = health.agents.find((agent) => agent.id === health.selectedAgentId);
+  return match ? formatAgentLabel(match.label) : health.selectedAgentId;
 }
 
 export function mergeRunResultIntoSession(

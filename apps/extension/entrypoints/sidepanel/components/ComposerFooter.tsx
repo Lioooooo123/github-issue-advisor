@@ -27,6 +27,7 @@ export function ComposerFooter({
         <textarea
           ref={composerRef}
           className="composer-input"
+          aria-label="补充背景信息"
           rows={
             composerFocused ||
             supplementText.includes("\n") ||
@@ -84,14 +85,18 @@ export function ComposerFooter({
               type="button"
               className="icon-btn"
               title="更多操作"
+              aria-label="更多操作"
+              aria-haspopup="menu"
+              aria-expanded={moreMenuOpen}
               onClick={() => setMoreMenuOpen((v) => !v)}
             >
               <IconKebab size={13} />
             </button>
             {moreMenuOpen && (
-              <div className="menu-popover">
+              <div role="menu" className="menu-popover">
                 <button
                   type="button"
+                  role="menuitem"
                   className="menu-item"
                   disabled={Boolean(progress)}
                   onClick={() => {
@@ -103,6 +108,7 @@ export function ComposerFooter({
                 </button>
                 <button
                   type="button"
+                  role="menuitem"
                   className="menu-item"
                   disabled={Boolean(progress)}
                   onClick={() => {

@@ -37,6 +37,7 @@ export function ContextBar({
       <button
         className="context-summary-btn"
         type="button"
+        aria-expanded={contextExpanded}
         onClick={() => setContextExpanded((v) => !v)}
       >
         <IconGitBranch size={12} />
@@ -77,8 +78,9 @@ export function ContextBar({
 
           {repoInfo?.status === "local_hit" && repoInfo.candidates.length > 1 && (
             <div className="field">
-              <label>命中多个本地仓库（切换路径）</label>
+              <label htmlFor="context-local-repo">命中多个本地仓库（切换路径）</label>
               <select
+                id="context-local-repo"
                 value={
                   settings?.preferredLocalPaths[
                     `${session.issueSnapshot.owner}/${session.issueSnapshot.repo}`.toLowerCase()
@@ -114,29 +116,27 @@ export function ContextBar({
                 <IconFileCode size={12} /> 参考源码文件（
                 {currentVersion.result.referencedFiles.length}）
               </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <div className="context-ref-list">
                 {currentVersion.result.referencedFiles.map((f) => (
-                  <div
-                    key={f.path}
-                    style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5 }}
-                  >
+                  <div key={f.path} className="context-ref-item">
                     {f.githubUrl && f.verified !== false ? (
                       <a
+                        className="context-ref-path"
                         href={f.githubUrl}
                         target="_blank"
                         rel="noreferrer"
-                        style={{ fontFamily: "var(--font-mono)" }}
                       >
                         {f.path}
                       </a>
                     ) : (
                       <span
-                        style={{ fontFamily: "var(--font-mono)", color: "var(--fg-subtle)" }}
+                        className="context-ref-path"
+                        style={{ color: "var(--fg-subtle)" }}
                       >
                         {f.path} {f.verified === false ? "(未验证)" : ""}
                       </span>
                     )}
-                    {f.note && <span style={{ color: "var(--fg-muted)" }}>— {f.note}</span>}
+                    {f.note && <span className="context-ref-note">{f.note}</span>}
                   </div>
                 ))}
               </div>

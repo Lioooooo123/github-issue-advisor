@@ -73,6 +73,7 @@ export const App: React.FC = () => {
   const [copiedCmdFlag, setCopiedCmdFlag] = useState(false);
 
   const [actionError, setActionError] = useState("");
+  const [settingsBusy, setSettingsBusy] = useState(false);
   const mainScrollRef = useRef<HTMLElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const currentIssueKeyRef = useRef<string | null>(null);
@@ -495,7 +496,8 @@ export const App: React.FC = () => {
     <div className="app-shell">
       {/* 1. Single sticky 44px top bar */}
       <TopBar connState={connState} health={health} parsedIssue={parsedIssue} session={session}
-        historyDisabled={restoringInitialIssue || !settings} historyMenuOpen={historyMenuOpen}
+        historyDisabled={restoringInitialIssue || !settings || settingsBusy} historyMenuOpen={historyMenuOpen}
+        settingsOpen={view === "settings"} settingsDisabled={!settings || settingsBusy}
         recentIssues={recentIssues} onToggleHistory={handleOpenHistoryMenu}
         onSelectIssue={url => {
           setHistoryMenuOpen(false);
@@ -551,6 +553,7 @@ export const App: React.FC = () => {
           settings={settings}
           health={health}
           onBack={() => setView("main")}
+          onBusyChange={setSettingsBusy}
           onHealthRead={setHealth}
           onSaved={async (nextSettings, nextHealth) => {
             await saveSettings(nextSettings);
@@ -570,7 +573,19 @@ export const App: React.FC = () => {
         <>
           {progress && <PinnedProgressBar progress={progress} onCancel={() => settings && void cancelRun(settings)} />}
           <main ref={mainScrollRef} className="main-scroll">
-            {actionError && <div className="warning-banner" role="status">{actionError}</div>}
+            {actionError && (
+              <div className="warning-banner" role="alert">
+                <span className="warning-banner-body">{actionError}</span>
+                <button
+                  type="button"
+                  className="banner-dismiss"
+                  aria-label="关闭提示"
+                  onClick={() => setActionError("")}
+                >
+                  关闭
+                </button>
+              </div>
+            )}
             <StateCards connState={connState} parsedIssue={parsedIssue} uiError={uiError}
               cloning={cloning} hasSession={!!session} progress={!!progress} health={health}
               repoInfo={repoInfo} copiedCmdFlag={copiedCmdFlag} copyText={copyText}
@@ -589,6 +604,7 @@ export const App: React.FC = () => {
               <AnalysisView details={analysisDetails} setDetails={setAnalysisDetails} session={session} currentVersion={currentVersion}
                 effectiveVersionIdx={effectiveVersionIdx} setViewingVersionIdx={setViewingVersionIdx}
                 versionMenuOpen={versionMenuOpen} setVersionMenuOpen={setVersionMenuOpen} progress={!!progress}
+                canFollowUp={connState === "connected"}
                 copiedMode={copiedMode} handleCopyExport={handleCopyExport}
                 handleToggleStepCompleted={handleToggleStepCompleted} handlePrefillQuestion={handlePrefillQuestion} />
             )}
