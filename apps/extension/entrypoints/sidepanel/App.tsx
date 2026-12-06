@@ -177,6 +177,7 @@ export const App: React.FC = () => {
 
   const windowId = useRef<number | undefined>(undefined);
   const [copyError, setCopyError] = useState("");
+  const mainScrollRef = useRef<HTMLElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const currentIssueKeyRef = useRef<string | null>(null);
   const progressRef = useRef<ActiveProgressState | null>(null);
@@ -374,7 +375,10 @@ export const App: React.FC = () => {
               setSession(merged.session);
               setViewingVersionIdx(merged.session.versions.length - 1);
               setProgress(null);
-              if (resolvedSupplement) setSupplementText("");
+              if (resolvedSupplement) {
+                setSupplementText("");
+                mainScrollRef.current?.scrollTo?.({ top: 0, behavior: "smooth" });
+              }
             }
           })().catch(error => {
             if (runTokenRef.current !== params.token || currentIssueKeyRef.current !== params.issueKey) return;
@@ -1202,7 +1206,24 @@ export const App: React.FC = () => {
         />
       ) : (
         <>
-          <main className="main-scroll">
+          {progress && (
+            <div className="progress-strip pinned-progress" role="status" aria-live="polite">
+              <span className="pulse-dot" />
+              <span className="progress-text">
+                {progress.stageMessage}
+                {progress.filesReadCount > 0 ? ` · ${progress.filesReadCount} 文件` : ""}
+                {` · ${elapsedSec}s`}
+              </span>
+              <button
+                className="btn btn-xs btn-danger"
+                type="button"
+                onClick={() => void handleCancelAnalysis()}
+              >
+                取消
+              </button>
+            </div>
+          )}
+          <main ref={mainScrollRef} className="main-scroll">
             {copyError && <div className="warning-banner" role="status">{copyError}</div>}
             {connState === "unreachable" && (
               <div className="state-card">
@@ -1451,24 +1472,9 @@ export const App: React.FC = () => {
                 </div>
               )}
 
-            {progress && (
+            {progress &&
+              (progress.readFiles.length > 0 || progress.candidates.length > 0 || !currentVersion) && (
               <div className="activity-feed">
-                <div className="progress-strip">
-                  <span className="pulse-dot" />
-                  <span className="progress-text">
-                    {progress.stageMessage}
-                    {progress.filesReadCount > 0 ? ` · ${progress.filesReadCount} 文件` : ""}
-                    {` · ${elapsedSec}s`}
-                  </span>
-                  <button
-                    className="btn btn-xs btn-danger"
-                    type="button"
-                    onClick={() => void handleCancelAnalysis()}
-                  >
-                    取消
-                  </button>
-                </div>
-
                 {progress.readFiles.length > 0 && (
                   <div className="card">
                     <div className="section-title" style={{ marginBottom: 6 }}>
@@ -1987,7 +1993,7 @@ export const App: React.FC = () => {
                   disabled={!supplementText.trim() || Boolean(progress)}
                   onClick={handleSubmitSupplement}
                 >
-                  更新建议
+                  {progress ? "更新中…" : "更新建议"}
                 </button>
               </div>
               <div className="composer-tools">

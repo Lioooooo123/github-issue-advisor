@@ -517,6 +517,16 @@ button.step-num.checked {
   background: var(--bg-subtle);
   font-size: 12px;
 }
+.progress-strip.pinned-progress {
+  border-radius: 0;
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  border-bottom: 1px solid var(--border-default);
+  background: var(--accent-subtle);
+  padding: 7px 12px;
+  flex-shrink: 0;
+}
 .progress-text {
   flex: 1;
   min-width: 0;

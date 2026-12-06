@@ -263,3 +263,43 @@ it("distinguishes a dead Bridge from a rejected start request", async () => {
   expect(failure).toMatchObject({ code: "bridge_unreachable", runId: "trace-7" });
   expect(latest).toHaveBeenCalledOnce();
 });
+
+it("keeps progress strip pinned outside main-scroll and shows updating label during follow-up", async () => {
+  browser({ [key]: { issueSnapshot: issue, versions: [version(1)] } });
+  vi.spyOn(connection, "connectBridge").mockResolvedValue({ settings: cfg, health, state: "connected" });
+  vi.spyOn(api, "resolveRepo").mockResolvedValue({ status: "not_found", candidates: [] });
+  vi.spyOn(api, "fetchLatestRun").mockResolvedValue({ found: false });
+  let releaseStream!: () => void;
+  vi.spyOn(api, "analyzeIssueStream").mockImplementation(
+    (_u, _t, _r, onEvent) =>
+      new Promise<void>((resolve) => {
+        onEvent({
+          type: "status",
+          stage: "analyzing",
+          message: "CLI 正在分析 Bridge 提供的上下文…",
+        });
+        releaseStream = resolve;
+      }),
+  );
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<App />));
+    const textarea = host.querySelector<HTMLTextAreaElement>("textarea.composer-input")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "补充说明");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const submit = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes("更新建议"))!;
+    await act(async () => submit.click());
+    const strip = host.querySelector(".progress-strip.pinned-progress");
+    expect(strip).not.toBeNull();
+    expect(strip?.closest(".main-scroll")).toBeNull();
+    expect(strip?.textContent).toContain("CLI 正在分析 Bridge 提供的上下文…");
+    expect(submit.textContent).toBe("更新中…");
+    releaseStream();
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
