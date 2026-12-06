@@ -382,6 +382,9 @@ function extractAvailableReadOnlyModes(
 }
 
 export interface AcpClientPoolOptions {
+  initializeTimeoutMs?: number;
+  probeTimeoutMs?: number;
+  setupTimeoutMs?: number;
   transportFactory?: AcpTransportFactory;
   cancelGraceMs?: number;
 }
@@ -390,15 +393,32 @@ export class AcpClientPool {
   // Single-flight process map keyed by agentId (H2)
   private pool = new Map<string, { sig: string; promise: Promise<ManagedProcess>; proc?: ManagedProcess }>();
   private readonly transportFactory: AcpTransportFactory;
+  private readonly timeouts: AcpClientPoolOptions;
   private readonly cancelGraceMs: number;
 
   constructor(options: AcpClientPoolOptions | AcpTransportFactory = {}) {
+    this.timeouts = typeof options === "function" ? {} : options;
     if (typeof options === "function") {
       this.transportFactory = options;
       this.cancelGraceMs = DEFAULT_CANCEL_GRACE_MS;
     } else {
       this.transportFactory = options.transportFactory ?? defaultTransportFactory;
       this.cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
+    }
+  }
+
+  private async boundedRpc<T>(proc: ManagedProcess, work: Promise<T>, milliseconds: number): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([work, new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new AnalysisError("analysis_timeout", "ACP 连接或会话配置超时，请重试。"));
+          this.disposeProcessByRef(proc);
+        }, Math.max(1, milliseconds));
+        timer.unref();
+      })]);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -433,7 +453,7 @@ export class AcpClientPool {
     if (proc.child && !proc.child.killed) {
       proc.child.kill("SIGTERM");
       setTimeout(() => {
-        if (proc.child && !proc.child.killed) proc.child.kill("SIGKILL");
+        if (proc.child?.exitCode === null && proc.child.signalCode === null) proc.child.kill("SIGKILL");
       }, 2000).unref();
     }
   }
@@ -465,6 +485,8 @@ export class AcpClientPool {
       }
     } else if (existing?.proc) {
       this.disposeProcessByRef(existing.proc);
+    } else if (existing) {
+      void existing.promise.then(proc => this.disposeProcessByRef(proc)).catch(() => {});
     }
 
     const startPromise = this.spawnAndInitializeProcess(spec, sig);
@@ -572,14 +594,14 @@ export class AcpClientPool {
           if (update.sessionUpdate === "tool_call_update" && !rawTitle && relFiles.length === 0) {
             return;
           }
-          const firstRelFile = relFiles[0];
-          const title = rawTitle || (firstRelFile ? `读取 ${firstRelFile}` : "查阅代码");
-          collector.onToolActivity?.({
-            title,
-            kind: update.kind ?? undefined,
-            filePath: firstRelFile,
-            filesReadCount: collector.observedFiles.size,
-          });
+          for (const filePath of relFiles.length ? relFiles : [undefined]) {
+            collector.onToolActivity?.({
+              title: rawTitle || (filePath ? `读取 ${filePath}` : "查阅代码"),
+              kind: update.kind ?? undefined,
+              filePath,
+              filesReadCount: collector.observedFiles.size,
+            });
+          }
         } else if (update.sessionUpdate === "agent_thought_chunk") {
           if (collector.phase !== "thinking") {
             collector.phase = "thinking";
@@ -623,7 +645,7 @@ export class AcpClientPool {
     });
 
     try {
-      const initResp = await connection.agent.request(methods.agent.initialize, {
+      const initResp = await this.boundedRpc(managed, connection.agent.request(methods.agent.initialize, {
         protocolVersion: PROTOCOL_VERSION,
         clientCapabilities: {
           fs: {
@@ -636,13 +658,14 @@ export class AcpClientPool {
           name: "github-issue-advisor-bridge",
           version: "0.1.0",
         },
-      });
+      }), this.timeouts.initializeTimeoutMs ?? 15_000);
 
       if (!initResp) {
         throw new Error("Empty initialize response from ACP agent");
       }
     } catch (err) {
       this.disposeProcessByRef(managed);
+      if (err instanceof AnalysisError) throw err;
       const stderr = transport.getStderrTail?.() ?? "";
       const message = formatAcpError(err);
       if (isAuthErrorMessage(`${message} ${stderr}`)) {
@@ -744,10 +767,11 @@ export class AcpClientPool {
     const emptyReal = await fsPromises.realpath(emptyCwd).catch(() => emptyCwd);
     const proc = await this.getOrStartProcess(spec);
 
-    const newResp = await proc.connection.agent.request(methods.agent.session.new, {
+    const deadline = Date.now() + (this.timeouts.probeTimeoutMs ?? 15_000);
+    const newResp = await this.boundedRpc(proc, proc.connection.agent.request(methods.agent.session.new, {
       cwd: emptyReal,
       mcpServers: [],
-    });
+    }), deadline - Date.now());
 
     const options = extractNonModeSelectOptions(newResp);
     const readOnlyModes = extractAvailableReadOnlyModes(newResp, spec.readOnlyModeCandidates);
@@ -755,9 +779,9 @@ export class AcpClientPool {
     // Best-effort close probe session if agent supports it (ignore unsupported method errors)
     const sessionMethods = methods.agent.session as Record<string, string>;
     if (sessionMethods.close) {
-      await proc.connection.agent
+      await this.boundedRpc(proc, proc.connection.agent
         .request(sessionMethods.close as never, { sessionId: newResp.sessionId } as never)
-        .catch(() => {});
+        .catch(() => {}), deadline - Date.now());
     }
 
     return {
@@ -869,10 +893,11 @@ export class AcpClientPool {
         sessionEntry!.readOnlyModeApplied !== null;
 
       if (!canReuse) {
-        const newResp = await proc.connection.agent.request(methods.agent.session.new, {
+        const deadline = Date.now() + (this.timeouts.setupTimeoutMs ?? 20_000);
+        const newResp = await this.boundedRpc(proc, proc.connection.agent.request(methods.agent.session.new, {
           cwd: snapshotRealRoot,
           mcpServers: [],
-        });
+        }), deadline - Date.now());
 
         sessionEntry = {
           sessionId: newResp.sessionId,
@@ -884,13 +909,13 @@ export class AcpClientPool {
         };
         proc.issueSessions.set(issueKey, sessionEntry);
         try {
-          sessionEntry.readOnlyModeApplied = await this.ensureReadOnlyMode(
+          sessionEntry.readOnlyModeApplied = await this.boundedRpc(proc, this.ensureReadOnlyMode(
             proc, newResp.sessionId, newResp, spec,
-          );
-          await this.applySafeSessionOptions(
+          ), deadline - Date.now());
+          await this.boundedRpc(proc, this.applySafeSessionOptions(
             proc, newResp.sessionId, newResp, spec, sessionOptions,
             sessionEntry.readOnlyModeApplied,
-          );
+          ), deadline - Date.now());
           if (sessionEntry.invalidated) {
             throw new AnalysisError("readonly_unverified", "配置会话期间 Agent 离开了只读模式。");
           }
@@ -945,7 +970,7 @@ export class AcpClientPool {
           sessionEntry!.invalidated = true;
           cancelSession(
             new AnalysisError(
-              "internal_error",
+              "readonly_unverified",
               "检测到越界文件访问或模式切换，已中止本次分析。",
             ),
           );
@@ -1029,7 +1054,12 @@ export class AcpClientPool {
           throw new AnalysisError("internal_error", `ACP 执行失败：${msg}`);
         } finally {
           resolveHardDeadline = null;
-          snapshotWarning = await params.checkSnapshotAfterPrompt();
+          try {
+            snapshotWarning = await params.checkSnapshotAfterPrompt();
+          } catch (error) {
+            sessionEntry!.invalidated = true;
+            if (!timedOut && !signal?.aborted) throw error;
+          }
           if (snapshotWarning) sessionEntry!.invalidated = true;
         }
 

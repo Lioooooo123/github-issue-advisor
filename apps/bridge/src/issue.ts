@@ -152,25 +152,29 @@ export async function fetchIssueViaRest(
   };
 
   let rawComments: IssueComment[] = [];
-  if ((issueData.comments ?? 0) > 0) {
+  const commentCount = issueData.comments ?? 0;
+  if (commentCount > 0) {
     try {
-      const commentsResp = await fetch(
-        `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}/comments?per_page=30`,
-        { headers, signal: AbortSignal.timeout(10_000) },
-      );
-      if (commentsResp.ok) {
-        const list = (await commentsResp.json()) as Array<{
-          id?: number;
-          user?: { login?: string } | null;
-          body?: string;
-          created_at?: string;
+      const lastPage = Math.ceil(commentCount / 30);
+      const fetchPage = async (page: number): Promise<IssueComment[]> => {
+        const resp = await fetch(
+          `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}/comments?per_page=30&page=${page}`,
+          { headers, signal: AbortSignal.timeout(10_000) },
+        );
+        if (!resp.ok) return [];
+        const list = (await resp.json()) as Array<{
+          id?: number; user?: { login?: string } | null; body?: string; created_at?: string;
         }>;
-        rawComments = list.map((c) => ({
+        return list.map(c => ({
           id: c.id !== undefined ? String(c.id) : undefined,
           author: c.user?.login ?? "ghost",
           body: c.body ?? "",
           createdAt: c.created_at,
         }));
+      };
+      rawComments = await fetchPage(lastPage);
+      if (lastPage > 1 && rawComments.length < MAX_COMMENTS_COUNT) {
+        rawComments = [...await fetchPage(lastPage - 1), ...rawComments];
       }
     } catch {
       // Non-fatal: continue with issue title/body
@@ -195,7 +199,7 @@ export async function fetchIssueViaRest(
     comments: commentsRes.comments,
     state: issueData.state?.toUpperCase(),
     source: "github_api",
-    truncated: bodyRes.truncated || commentsRes.truncated,
+    truncated: bodyRes.truncated || commentsRes.truncated || commentCount > rawComments.length,
     capturedAt: new Date().toISOString(),
   };
 }

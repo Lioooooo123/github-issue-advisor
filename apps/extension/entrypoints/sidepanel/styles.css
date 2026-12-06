@@ -997,3 +997,6 @@ button.step-num.checked {
 .agent-active { color: var(--accent-fg); white-space: nowrap; }
 .settings-footer .settings-review { max-height: 24vh; overflow-y: auto; margin-bottom: 8px; }
 .settings-review + .settings-footer-row { justify-content: flex-start; }
+
+.history-row { display: flex; align-items: center; gap: 4px; }
+.history-row .menu-item { flex: 1; min-width: 0; }

@@ -21,7 +21,7 @@ function normalizeRelPath(
   snapshotOriginalRoot: string,
   snapshotRealRoot: string,
 ): string {
-  const cleaned = rawPath.trim().replace(/^`+|`+$/g, "");
+  const cleaned = rawPath.trim().replaceAll("\\", "/").replace(/^`+|`+$/g, "");
   if (path.isAbsolute(cleaned)) {
     const fromReal = stripRootPrefix(cleaned, snapshotRealRoot);
     if (fromReal !== null) return fromReal;
@@ -150,16 +150,19 @@ export async function verifyAndEnrichResult(
   const fileLinesCache = new Map<string, string[] | null>();
 
   const verifyCodeRef = async (ref: CodeRef): Promise<CodeRef> => {
-    const relPath = normalizeRelPath(ref.path, snapshotOriginalRoot, snapshotRealRoot);
+    const rawPath = ref.path.trim().replace(/^`+|`+$/g, "");
+    const embedded = ref.line == null ? /^(.*)(?::|#L)([1-9]\d*)$/.exec(rawPath) : null;
+    const line = ref.line ?? (embedded ? Number(embedded[2]) : null);
+    const relPath = normalizeRelPath(embedded?.[1] ?? rawPath, snapshotOriginalRoot, snapshotRealRoot);
     const { verified, snippet } = await checkFileAndLine(
       snapshotRealRoot,
       relPath,
-      ref.line,
+      line,
       fileLinesCache,
     );
     return {
       path: relPath,
-      line: ref.line ?? null,
+      line,
       verified,
       githubUrl: verified
         ? buildGitHubBlobUrl(
@@ -168,7 +171,7 @@ export async function verifyAndEnrichResult(
             repoContext.commitSha,
             repoContext.remoteVerified,
             relPath,
-            ref.line,
+            line,
           )
         : undefined,
       snippet: verified ? snippet : undefined,

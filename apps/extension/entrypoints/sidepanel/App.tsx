@@ -19,7 +19,6 @@ import {
 import {
   BridgeHttpError,
   analyzeIssueStream,
-  attachRunStream,
   cancelAnalysis,
   cancelRepoClone,
   cloneRepoStream,
@@ -27,10 +26,12 @@ import {
   fetchLatestRun,
   resolveRepo,
 } from "../../utils/bridge-api.js";
+import { watchRunStream } from "../../utils/run-stream.js";
 import { connectBridge } from "../../utils/auto-connect.js";
 import { extractIssueFromTabDom } from "../../utils/dom-extractor.js";
 import { InlineMarkdown } from "../../utils/inline-markdown.js";
 import {
+  clearIssueSession,
   consumePendingAction,
   listRecentIssueSessions,
   loadIssueSession,
@@ -173,6 +174,8 @@ export const App: React.FC = () => {
   const [copiedMode, setCopiedMode] = useState<"markdown" | "agent" | "clarify" | null>(null);
   const [copiedCmdFlag, setCopiedCmdFlag] = useState(false);
 
+  const windowId = useRef<number | undefined>(undefined);
+  const [copyError, setCopyError] = useState("");
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const currentIssueKeyRef = useRef<string | null>(null);
   const progressRef = useRef<ActiveProgressState | null>(null);
@@ -183,25 +186,24 @@ export const App: React.FC = () => {
   progressRef.current = progress;
 
   const parsedIssue = useMemo(() => parseGitHubIssueUrl(activeUrl), [activeUrl]);
-  const currentVersion = useMemo(() => {
-    if (!session || session.versions.length === 0) return null;
-    if (viewingVersionIdx >= 0 && viewingVersionIdx < session.versions.length) {
-      return session.versions[viewingVersionIdx]!;
-    }
-    return session.versions[session.versions.length - 1]!;
-  }, [session, viewingVersionIdx]);
+  const latestVersionIdx = (session?.versions.length ?? 0) - 1;
+  const effectiveVersionIdx = viewingVersionIdx >= 0 && viewingVersionIdx <= latestVersionIdx
+    ? viewingVersionIdx : latestVersionIdx;
+  const version = session?.versions[effectiveVersionIdx];
+  const currentVersion = version?.result && version.repoContext ? version : null;
+  const startedAt = progress?.startedAt;
 
   // Live timer while analyzing
   useEffect(() => {
-    if (!progress) {
+    if (startedAt === undefined) {
       setElapsedSec(0);
       return;
     }
-    const id = window.setInterval(() => {
-      setElapsedSec(Math.max(0, Math.floor((Date.now() - progress.startedAt) / 1000)));
-    }, 1000);
+    const tick = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    tick();
+    const id = window.setInterval(tick, 1000);
     return () => window.clearInterval(id);
-  }, [progress]);
+  }, [startedAt]);
 
   // Detach client stream on unmount (without cancelling bridge execution)
   useEffect(() => {
@@ -293,7 +295,7 @@ export const App: React.FC = () => {
       existingSession: IssueSession | null;
       supplement: string | null;
     }) => {
-      return (event: AnalyzeSseEvent) => {
+      return (event: AnalyzeSseEvent, recoveredSnapshot?: IssueSnapshot) => {
         const isStillCurrent =
           runTokenRef.current === params.token && currentIssueKeyRef.current === params.issueKey;
 
@@ -301,14 +303,14 @@ export const App: React.FC = () => {
           if (!isStillCurrent) return;
           setProgress((prev) =>
             prev
-              ? { ...prev, runId: event.runId, stageMessage: `已启动 ${event.agentLabel}` }
+              ? { ...prev, startedAt: event.startedAt ?? prev.startedAt, runId: event.runId, stageMessage: `已启动 ${event.agentLabel}` }
               : {
                   runId: event.runId,
                   stageMessage: `已启动 ${event.agentLabel}`,
                   filesReadCount: 0,
                   readFiles: [],
                   candidates: [],
-                  startedAt: Date.now(),
+                  startedAt: event.startedAt ?? Date.now(),
                 },
           );
         } else if (event.type === "status") {
@@ -338,7 +340,7 @@ export const App: React.FC = () => {
           // then update React state ONLY if still viewing the same issue & stream token.
           void (async () => {
             const latestStored = await loadIssueSession(params.issueKey);
-            let snapshot = params.fallbackIssueSnapshot ?? latestStored?.issueSnapshot ?? null;
+            let snapshot = recoveredSnapshot ?? params.fallbackIssueSnapshot ?? latestStored?.issueSnapshot ?? null;
             if (!snapshot) {
               const latest = await fetchLatestRun(
                 params.cfg.bridgeUrl,
@@ -347,7 +349,7 @@ export const App: React.FC = () => {
               ).catch(() => null);
               snapshot = latest?.result?.issueSnapshot ?? null;
             }
-            if (!snapshot) return;
+            if (!snapshot) throw new Error("无法恢复本次分析的 Issue 信息，请重试。");
 
             const resolvedSupplement =
               event.supplement !== undefined ? event.supplement : params.supplement;
@@ -373,7 +375,11 @@ export const App: React.FC = () => {
               setProgress(null);
               if (resolvedSupplement) setSupplementText("");
             }
-          })();
+          })().catch(error => {
+            if (runTokenRef.current !== params.token || currentIssueKeyRef.current !== params.issueKey) return;
+            setProgress(null);
+            setUiError({code: "internal_error", message: String(error)});
+          });
         } else if (event.type === "error") {
           if (!isStillCurrent) return;
           setProgress(null);
@@ -440,35 +446,14 @@ export const App: React.FC = () => {
       });
 
       try {
-        await attachRunStream(
-          params.cfg.bridgeUrl,
-          params.cfg.token,
-          params.issueKey,
-          onEvent,
-          abortController.signal,
-        );
-      } catch {
-        // If stream closed before result arrived (e.g., finished right between status check and attach),
-        // fetch latest completed result once.
-        if (runTokenRef.current === myToken && !abortController.signal.aborted) {
-          const latest = await fetchLatestRun(
-            params.cfg.bridgeUrl,
-            params.cfg.token,
-            params.issueKey,
-          ).catch(() => null);
-          if (latest?.found && latest.status === "completed" && latest.result) {
-            const latestStored = await loadIssueSession(params.issueKey);
-            const merged = mergeRunResultIntoSession(latestStored ?? params.existingSession, latest.result);
-            if (merged.changed) await saveIssueSession(merged.session);
-            if (currentIssueKeyRef.current === params.issueKey) {
-              setSession(merged.session);
-              setViewingVersionIdx(merged.session.versions.length - 1);
-            }
-          }
-          if (currentIssueKeyRef.current === params.issueKey) {
-            setProgress(null);
-          }
-        }
+        await watchRunStream({
+          bridgeUrl: params.cfg.bridgeUrl, token: params.cfg.token, issueKey: params.issueKey,
+          signal: abortController.signal, runId: params.runId, onEvent,
+        });
+      } catch (error) {
+        if (runTokenRef.current !== myToken || abortController.signal.aborted) return;
+        setProgress(null);
+        setUiError({code: "internal_error", message: error instanceof Error ? error.message : String(error)});
       }
     },
     [createStreamEventHandler],
@@ -506,6 +491,7 @@ export const App: React.FC = () => {
 
       currentIssueKeyRef.current = parsed.key;
       let loaded = await loadIssueSession(parsed.key);
+      if (currentIssueKeyRef.current !== parsed.key) return {session: null, isRunning: false};
       setSession(loaded);
       setViewingVersionIdx(loaded ? loaded.versions.length - 1 : -1);
 
@@ -612,20 +598,15 @@ export const App: React.FC = () => {
           supplement: opts.supplement,
         });
 
-        await analyzeIssueStream(
-          opts.cfg.bridgeUrl,
-          opts.cfg.token,
-          {
-            issueSnapshot,
-            supplement: opts.supplement,
-            previousSupplements,
-            previousResult,
+        await watchRunStream({
+          bridgeUrl: opts.cfg.bridgeUrl, token: opts.cfg.token, issueKey: parsed.key,
+          signal: streamAbort.signal, onEvent,
+          start: handle => analyzeIssueStream(opts.cfg.bridgeUrl, opts.cfg.token, {
+            issueSnapshot, supplement: opts.supplement, previousSupplements, previousResult,
             selectedLocalPath: chosenLocalPath,
             repoModePreference: opts.repoModePreference ?? "auto",
-          },
-          onEvent,
-          streamAbort.signal,
-        );
+          }, handle, streamAbort.signal),
+        });
       } catch (err) {
         if (streamAbort.signal.aborted || runTokenRef.current !== myToken) return;
         setProgress(null);
@@ -650,6 +631,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     let mounted = true;
     void (async () => {
+      windowId.current = (await chrome.windows?.getCurrent?.().catch(() => undefined))?.id;
       const saved = await loadSettings();
       if (!mounted) return;
       const { settings: cfg, health: h } = await checkBridge(saved);
@@ -713,6 +695,7 @@ export const App: React.FC = () => {
       }
 
       if (m.type === "TAB_ISSUE_NAVIGATED" && typeof m.url === "string" && m.isActive) {
+        if (windowId.current !== undefined && typeof m.windowId === "number" && windowId.current !== m.windowId) return;
         const fromTabSwitch = Boolean(m.fromTabSwitch);
         const targetTabId = typeof m.tabId === "number" ? m.tabId : undefined;
         if (!fromTabSwitch && activeTabId !== null && targetTabId !== activeTabId) return;
@@ -726,6 +709,15 @@ export const App: React.FC = () => {
     chrome.runtime.onMessage.addListener(listener);
     return () => chrome.runtime.onMessage.removeListener(listener);
   }, [activeTabId, health, loadOrRecoverIssue, runAnalysis, settings]);
+
+  const reconnect = async () => {
+    if (!settings) return;
+    const key = currentIssueKeyRef.current;
+    const connection = await checkBridge(settings);
+    if (key && key === currentIssueKeyRef.current && connection.health) {
+      await loadOrRecoverIssue(activeUrl, connection.settings, connection.health);
+    }
+  };
 
   const handleRetryLast = (overrides?: Partial<RunAnalysisOptions>) => {
     if (!settings) return;
@@ -830,10 +822,21 @@ export const App: React.FC = () => {
     }, 20);
   };
 
+  const copyText = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyError("");
+      return true;
+    } catch {
+      setCopyError("复制失败，请检查剪贴板权限后重试。");
+      return false;
+    }
+  };
+
   const handleCopyExport = async (mode: "markdown" | "agent" | "clarify") => {
     if (!session || !currentVersion) return;
     const supplements = session.versions
-      .slice(0, viewingVersionIdx + 1)
+      .slice(0, effectiveVersionIdx + 1)
       .map((v) => v.supplement)
       .filter((s): s is string => Boolean(s));
     const text =
@@ -853,7 +856,7 @@ export const App: React.FC = () => {
               currentVersion.version,
               supplements,
             );
-    await navigator.clipboard.writeText(text);
+    if (!await copyText(text)) return;
     setCopiedMode(mode);
     window.setTimeout(() => setCopiedMode((cur) => (cur === mode ? null : cur)), 1800);
   };
@@ -919,7 +922,7 @@ export const App: React.FC = () => {
       parts.push(`${rc.branch ?? "HEAD"}@${rc.commitShort ?? "?"}`);
       parts.push(rc.mode === "local_snapshot" ? "本地快照" : "缓存浅克隆");
     }
-    const commentCount = session.issueSnapshot.comments.length;
+    const commentCount = session.issueSnapshot.comments?.length ?? 0;
     parts.push(commentCount > 0 ? `Issue+${commentCount} 评论` : "Issue 正文");
     const refCount = currentVersion.result.referencedFiles.filter((f) => f.verified !== false).length;
     if (refCount > 0) parts.push(`参考 ${refCount} 文件`);
@@ -986,23 +989,33 @@ export const App: React.FC = () => {
                 </div>
               ) : (
                 recentIssues.map((item) => (
-                  <button
-                    key={item.key}
-                    type="button"
-                    className={`menu-item ${item.key === parsedIssue?.key ? "active" : ""}`}
-                    onClick={() => {
-                      setHistoryMenuOpen(false);
-                      setView("main");
-                      if (settings) {
-                        void loadOrRecoverIssue(item.url, settings, health);
-                      }
-                    }}
-                  >
-                    <strong>
-                      {item.key} · v{item.versionCount}
-                    </strong>
-                    <span className="menu-sub">{item.title}</span>
-                  </button>
+                  <div className="history-row" key={item.key}>
+                    <button
+                      type="button"
+                      className={`menu-item ${item.key === parsedIssue?.key ? "active" : ""}`}
+                      onClick={() => {
+                        setHistoryMenuOpen(false);
+                        setView("main");
+                        if (settings) {
+                          void loadOrRecoverIssue(item.url, settings, health);
+                        }
+                      }}
+                    >
+                      <strong>
+                        {item.key} · v{item.versionCount}
+                      </strong>
+                      <span className="menu-sub">{item.title}</span>
+                    </button>
+                    <button type="button" className="btn btn-xs" aria-label={`删除 ${item.key} 的历史记录`}
+                      onClick={async () => {
+                        await clearIssueSession(item.key);
+                        if (currentIssueKeyRef.current === item.key) {
+                          setSession(null);
+                          setViewingVersionIdx(-1);
+                        }
+                        setRecentIssues(await listRecentIssueSessions());
+                      }}>删除</button>
+                  </div>
                 ))
               )}
             </div>
@@ -1169,6 +1182,8 @@ export const App: React.FC = () => {
             await saveSettings(nextSettings);
             setSettings(nextSettings);
             setHealth(nextHealth);
+            setUiError(previous => previous && ["agent_auth_required", "agent_model_unavailable",
+              "readonly_unverified", "agent_not_found"].includes(previous.code) ? null : previous);
             setConnState(
               nextHealth ? "connected" : nextSettings.token ? "unreachable" : "unpaired",
             );
@@ -1180,6 +1195,7 @@ export const App: React.FC = () => {
       ) : (
         <>
           <main className="main-scroll">
+            {copyError && <div className="warning-banner" role="status">{copyError}</div>}
             {connState === "unreachable" && (
               <div className="state-card">
                 <div className="state-title">
@@ -1194,7 +1210,7 @@ export const App: React.FC = () => {
                     className="btn btn-primary"
                     type="button"
                     onClick={async () => {
-                      await navigator.clipboard.writeText("pnpm dev:bridge");
+                      if (!await copyText("pnpm dev:bridge")) return;
                       setCopiedCmdFlag(true);
                       window.setTimeout(() => setCopiedCmdFlag(false), 1500);
                     }}
@@ -1204,7 +1220,7 @@ export const App: React.FC = () => {
                   <button
                     className="btn"
                     type="button"
-                    onClick={() => settings && void checkBridge(settings)}
+                    onClick={() => void reconnect()}
                   >
                     <IconSync size={12} /> 重新连接
                   </button>
@@ -1216,7 +1232,7 @@ export const App: React.FC = () => {
               <div className="state-card">
                 <div className="state-title"><IconAlert size={14} /> Bridge 状态检查未完成</div>
                 <p className="state-desc">本地服务可访问，请重试连接。</p>
-                <button className="btn" type="button" onClick={() => settings && void checkBridge(settings)}>
+                <button className="btn" type="button" onClick={() => void reconnect()}>
                   <IconSync size={12} /> 重新连接
                 </button>
               </div>
@@ -1487,6 +1503,14 @@ export const App: React.FC = () => {
 
             {currentVersion && session && (
               <>
+                {effectiveVersionIdx < latestVersionIdx && (
+                  <div className="change-banner">
+                    正在查看历史版本 v{currentVersion.version} ·{" "}
+                    <button type="button" className="btn btn-xs" onClick={() => setViewingVersionIdx(latestVersionIdx)}>
+                      回到最新 v{session.versions[latestVersionIdx]!.version}
+                    </button>
+                  </div>
+                )}
                 {currentVersion.result.untrustedWarning && (
                   <div className="warning-banner">
                     <IconAlert size={14} />
@@ -1851,6 +1875,7 @@ export const App: React.FC = () => {
                                   <button
                                     type="button"
                                     className="btn btn-xs"
+                                    disabled={Boolean(progress)}
                                     onClick={() => handlePrefillQuestion(q.question)}
                                   >
                                     <IconReply size={11} /> 补充这条

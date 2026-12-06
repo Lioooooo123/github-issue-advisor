@@ -103,17 +103,18 @@ it("opens installation help when no agents are available and shows newly detecte
     readOnlyVerified: true, readOnlyNote: "", commandPreview: "codex exec" };
   const health = { ok: true, version: "1", selectedAgentId: missing.id, agents: [missing],
     agentSessionOptions: {}, scanRoots: [], repoOverrides: {}, configPath: "", ghAvailable: true };
+  const readHealth = vi.fn();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("fetch", async (url: string) => Response.json(url.endsWith("/probe")
     ? { agentId: missing.id, options: [], readOnlyModes: [] }
-    : { ...health, agents: [{ ...missing, available: true }] }));
+    : { ...health, scanRoots: ["/new-root"], ghAvailable: false, agents: [{ ...missing, available: true }] }));
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
   try {
     await act(async () => root.render(<SettingsView settings={{
       bridgeUrl: "http://127.0.0.1:4319", token: "test", preferredLocalPaths: {},
-    }} health={health} onHealthRead={() => {}} onBack={() => {}} onSaved={() => {}} />));
+    }} health={health} onHealthRead={readHealth} onBack={() => {}} onSaved={() => {}} />));
     const button = (label: string) => Array.from(host.querySelectorAll("button")).find(node => node.textContent?.includes(label))!;
     expect(host.querySelector('input[type="radio"]')).toBeNull();
     await act(async () => button("查看安装选项").click());
@@ -121,6 +122,9 @@ it("opens installation help when no agents are available and shows newly detecte
     await act(async () => button("安装后重新检测").click());
     expect(host.querySelector<HTMLInputElement>('input[value="codex-cli"]')?.checked).toBe(true);
     expect(host.textContent).toContain("已检测到所需 CLI 参数");
+    await act(async () => button("重新检测配置").click());
+    expect(readHealth).toHaveBeenLastCalledWith(expect.objectContaining({scanRoots: ["/new-root"], ghAvailable: false}));
+    expect(host.textContent).toContain("/new-root");
   } finally {
     await act(async () => root.unmount());
     host.remove();

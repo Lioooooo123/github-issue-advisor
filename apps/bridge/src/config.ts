@@ -190,6 +190,16 @@ export async function ensureBaseDirs(): Promise<void> {
   await fs.mkdir(getEmptyCwdDir(), { recursive: true, mode: 0o700 });
 }
 
+async function atomicWrite(file: string, contents: string): Promise<void> {
+  const temp = file + "." + crypto.randomUUID() + ".tmp";
+  try {
+    await fs.writeFile(temp, contents, { mode: 0o600, flag: "wx" });
+    await fs.rename(temp, file);
+  } finally {
+    await fs.rm(temp, { force: true });
+  }
+}
+
 export async function loadOrCreateToken(): Promise<{ token: string; created: boolean }> {
   await ensureBaseDirs();
   const tokenPath = getTokenPath();
@@ -198,12 +208,11 @@ export async function loadOrCreateToken(): Promise<{ token: string; created: boo
     if (existing.length >= 32) {
       return { token: existing, created: false };
     }
-  } catch {
-    // create new token below
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   const token = crypto.randomBytes(32).toString("hex");
-  await fs.writeFile(tokenPath, `${token}\n`, { mode: 0o600 });
-  await fs.chmod(tokenPath, 0o600);
+  await atomicWrite(tokenPath, `${token}\n`);
   return { token, created: true };
 }
 
@@ -256,11 +265,46 @@ export async function detectExistingDefaultRoots(
 }
 
 export async function loadOrCreateConfig(): Promise<BridgeConfigFile> {
+  return (await readConfigFile()).effective;
+}
+
+export async function readConfigFile(): Promise<{ stored: Partial<BridgeConfigFile>; effective: BridgeConfigFile }> {
   await ensureBaseDirs();
   const configPath = getConfigPath();
+  let raw: string;
   try {
-    const raw = await fs.readFile(configPath, "utf8");
+    raw = await fs.readFile(configPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new Error("读取配置失败 " + configPath, { cause: error });
+    }
+    const specs = getBuiltinAgentSpecs();
+    let defaultAgent = "opencode";
+    for (const spec of specs) {
+      if (await isCommandAvailable(spec.command)) {
+        defaultAgent = spec.id;
+        break;
+      }
+    }
+    const portEnv = process.env.ISSUE_ADVISOR_PORT
+      ? Number.parseInt(process.env.ISSUE_ADVISOR_PORT, 10)
+      : undefined;
+    const config: BridgeConfigFile = {
+      port: portEnv && Number.isFinite(portEnv) ? portEnv : DEFAULT_BRIDGE_PORT,
+      selectedAgentId: defaultAgent,
+      agentSessionOptions: {},
+      scanRoots: await detectExistingDefaultRoots(),
+      repoOverrides: {},
+      customAgents: {},
+      initialTimeoutMs: 300_000,
+      followUpTimeoutMs: 180_000,
+    };
+    await saveConfig(config);
+    return {stored: config, effective: config};
+  }
+  try {
     const parsed = JSON.parse(raw) as Partial<BridgeConfigFile>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Expected an object");
     const portEnv = process.env.ISSUE_ADVISOR_PORT
       ? Number.parseInt(process.env.ISSUE_ADVISOR_PORT, 10)
       : undefined;
@@ -291,7 +335,7 @@ export async function loadOrCreateConfig(): Promise<BridgeConfigFile> {
         }
       }
     }
-    return {
+    const effective = {
       port: portEnv && Number.isFinite(portEnv) ? portEnv : (parsed.port ?? DEFAULT_BRIDGE_PORT),
       selectedAgentId: parsed.selectedAgentId ?? "opencode",
       agentSessionOptions: sanitizedSessionOptions,
@@ -306,38 +350,15 @@ export async function loadOrCreateConfig(): Promise<BridgeConfigFile> {
       followUpTimeoutMs:
         typeof parsed.followUpTimeoutMs === "number" ? parsed.followUpTimeoutMs : 180_000,
     };
-  } catch {
-    const specs = getBuiltinAgentSpecs();
-    let defaultAgent = "opencode";
-    for (const spec of specs) {
-      if (await isCommandAvailable(spec.command)) {
-        defaultAgent = spec.id;
-        break;
-      }
-    }
-    const portEnv = process.env.ISSUE_ADVISOR_PORT
-      ? Number.parseInt(process.env.ISSUE_ADVISOR_PORT, 10)
-      : undefined;
-    const config: BridgeConfigFile = {
-      port: portEnv && Number.isFinite(portEnv) ? portEnv : DEFAULT_BRIDGE_PORT,
-      selectedAgentId: defaultAgent,
-      agentSessionOptions: {},
-      scanRoots: await detectExistingDefaultRoots(),
-      repoOverrides: {},
-      customAgents: {},
-      initialTimeoutMs: 300_000,
-      followUpTimeoutMs: 180_000,
-    };
-    await saveConfig(config);
-    return config;
+    return {stored: parsed, effective};
+  } catch (error) {
+    throw new Error("配置文件无效 " + configPath, { cause: error });
   }
 }
 
-export async function saveConfig(config: BridgeConfigFile): Promise<void> {
+export async function saveConfig(config: Partial<BridgeConfigFile>): Promise<void> {
   await ensureBaseDirs();
-  await fs.writeFile(getConfigPath(), `${JSON.stringify(config, null, 2)}\n`, {
-    mode: 0o600,
-  });
+  await atomicWrite(getConfigPath(), `${JSON.stringify(config, null, 2)}\n`);
 }
 
 export function getAllAgentSpecs(config: BridgeConfigFile): AgentRuntimeSpec[] {

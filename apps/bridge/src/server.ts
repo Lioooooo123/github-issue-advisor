@@ -19,6 +19,7 @@ import {
   getAllAgentSpecs,
   getConfigPath,
   loadOrCreateConfig,
+  readConfigFile,
   loadOrCreateToken,
   probeAvailableAgents,
   saveConfig,
@@ -34,6 +35,7 @@ import {
   cloneRepoToCache,
   discardSnapshot,
   prepareIsolatedSnapshot,
+  pruneSnapshots,
   verifySnapshotClean,
 } from "./repo.js";
 import { applyCorsHeaders, validateRequestSecurity } from "./security.js";
@@ -73,7 +75,9 @@ interface RunRecord {
   status: "running" | "completed" | "error";
   abortController: AbortController;
   subscribers: Set<ServerResponse>;
-  startedEvent: AnalyzeSseEvent;
+  startedEvent: Extract<AnalyzeSseEvent, {type: "run_started"}>;
+  readFiles: string[];
+  filesReadCount: number;
   lastRepoEvent?: AnalyzeSseEvent;
   lastPresearchEvent?: AnalyzeSseEvent;
   lastProgressEvent?: AnalyzeSseEvent;
@@ -100,7 +104,6 @@ export interface BridgeServerOptions {
   token?: string;
   nativeToken?: string;
   config?: BridgeConfigFile;
-  allowedOrigins?: string[];
   transportFactory?: AcpTransportFactory;
   cancelGraceMs?: number;
   cloneFn?: typeof cloneRepoToCache;
@@ -135,6 +138,9 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): P
         reject(new Error("Invalid JSON body"));
       }
     });
+    const interrupted = () => reject(new Error("Request body interrupted"));
+    req.once("aborted", interrupted);
+    req.once("close", () => { if (!req.complete) interrupted(); });
     req.on("error", reject);
   });
 }
@@ -185,6 +191,8 @@ export async function startBridgeServer(
   });
   const doClone = options.cloneFn ?? cloneRepoToCache;
 
+  const activeSnapshotPaths = new Set<string>();
+  let configWrites = Promise.resolve();
   const runsById = new Map<string, RunRecord>();
   const latestRunByIssue = new Map<string, RunRecord>();
   const activeClones = new Map<string, AbortController>();
@@ -213,6 +221,14 @@ export async function startBridgeServer(
       run.lastProgressEvent = event;
     }
 
+    if (event.type === "tool_activity") {
+      run.filesReadCount = event.filesReadCount;
+      if (event.filePath && !run.readFiles.includes(event.filePath)) {
+        run.readFiles.push(event.filePath);
+        if (run.readFiles.length > 12) run.readFiles.shift();
+      }
+    }
+
     for (const sub of Array.from(run.subscribers)) {
       if (sub.writableEnded || sub.destroyed) {
         run.subscribers.delete(sub);
@@ -231,6 +247,15 @@ export async function startBridgeServer(
 
     const stopHeartbeat = startSseHeartbeat(res);
     run.subscribers.add(res);
+    writeSseEvent(res, run.startedEvent);
+    if (run.lastRepoEvent) writeSseEvent(res, run.lastRepoEvent);
+    if (run.lastPresearchEvent) writeSseEvent(res, run.lastPresearchEvent);
+    for (const filePath of run.readFiles) {
+      if (run.lastProgressEvent?.type !== "tool_activity" || run.lastProgressEvent.filePath !== filePath) {
+        writeSseEvent(res, {type: "tool_activity", title: "读取 " + filePath, filePath, filesReadCount: run.filesReadCount});
+      }
+    }
+    if (run.lastProgressEvent) writeSseEvent(res, run.lastProgressEvent);
     // M1: Use res.on("close") rather than req.on("close") to detect actual client disconnect
     res.on("close", () => {
       stopHeartbeat();
@@ -239,57 +264,58 @@ export async function startBridgeServer(
   };
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", `http://127.0.0.1:${activePort}`);
-    const pathname = url.pathname;
-    const method = req.method ?? "GET";
-
-    if (method === "OPTIONS") {
-      const check = validateRequestSecurity(
-        req,
-        { port: activePort, token, allowedOrigins: options.allowedOrigins },
-        true,
-      );
-      if (!check.ok) {
-        sendJson(res, check.statusCode ?? 403, { error: check.code, message: check.message });
-        return;
-      }
-      applyCorsHeaders(res, check.corsOrigin);
-      res.statusCode = 204;
-      res.end();
-      return;
-    }
-
-    if (method === "GET" && pathname === "/api/ping") {
-      const check = validateRequestSecurity(
-        req,
-        { port: activePort, token, allowedOrigins: options.allowedOrigins },
-        true,
-      );
-      if (!check.ok) {
-        sendJson(res, check.statusCode ?? 403, { error: check.code, message: check.message });
-        return;
-      }
-      sendJson(res, 200, { ok: true, version: BRIDGE_VERSION }, check.corsOrigin);
-      return;
-    }
-
-    const auth = validateRequestSecurity(req, {
-      port: activePort,
-      token,
-      nativeToken: options.nativeToken,
-      allowedOrigins: options.allowedOrigins,
-    });
-    if (!auth.ok) {
-      sendJson(
-        res,
-        auth.statusCode ?? 401,
-        { code: auth.code ?? "unauthorized", message: auth.message },
-        auth.corsOrigin,
-      );
-      return;
-    }
-
+    let corsOrigin: string | undefined;
     try {
+      const url = new URL(req.url ?? "/", `http://127.0.0.1:${activePort}`);
+      const pathname = url.pathname;
+      const method = req.method ?? "GET";
+
+      if (method === "OPTIONS") {
+        const check = validateRequestSecurity(
+          req,
+          { port: activePort, token },
+          true,
+        );
+        if (!check.ok) {
+          sendJson(res, check.statusCode ?? 403, { error: check.code, message: check.message });
+          return;
+        }
+        applyCorsHeaders(res, check.corsOrigin);
+        res.statusCode = 204;
+        res.end();
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/ping") {
+        const check = validateRequestSecurity(
+          req,
+          { port: activePort, token },
+          true,
+        );
+        if (!check.ok) {
+          sendJson(res, check.statusCode ?? 403, { error: check.code, message: check.message });
+          return;
+        }
+        sendJson(res, 200, { ok: true, version: BRIDGE_VERSION }, check.corsOrigin);
+        return;
+      }
+
+      const auth = validateRequestSecurity(req, {
+        port: activePort,
+        token,
+        nativeToken: options.nativeToken,
+      });
+      if (!auth.ok) {
+        sendJson(
+          res,
+          auth.statusCode ?? 401,
+          { code: auth.code ?? "unauthorized", message: auth.message },
+          auth.corsOrigin,
+        );
+        return;
+      }
+
+      corsOrigin = auth.corsOrigin;
       pruneExpiredRuns();
 
       if (method === "GET" && pathname === "/api/health") {
@@ -364,64 +390,68 @@ export async function startBridgeServer(
           );
           return;
         }
-        const specs = getAllAgentSpecs(config);
-        const selected = specs.find(s => s.id === parsed.data.selectedAgentId);
-        if (!selected) {
-          sendJson(
-            res,
-            400,
-            { code: "unknown_agent", message: `Unknown agentId: ${parsed.data.selectedAgentId}` },
-            auth.corsOrigin,
-          );
-          return;
-        }
-        const cliError = selected.transport === "cli" && cliOptionsError(parsed.data.agentSessionOptions);
-        if (cliError) {
-          sendJson(res, 400, {code: "forbidden_option", message: cliError}, auth.corsOrigin);
-          return;
-        }
-        let nextAgentSessionOptions = { ...(config.agentSessionOptions ?? {}) };
-        if (parsed.data.agentSessionOptions !== undefined) {
-          const forbiddenKey = Object.keys(parsed.data.agentSessionOptions).find(
-            (k) => k.toLowerCase() === "mode",
-          );
-          if (forbiddenKey) {
+        const update = configWrites.then(async () => {
+          const disk = options.config ? undefined : await readConfigFile();
+          const current = disk?.effective ?? config;
+          const specs = getAllAgentSpecs(current);
+          const selected = specs.find(s => s.id === parsed.data.selectedAgentId);
+          if (!selected) {
             sendJson(
               res,
               400,
-              { code: "forbidden_option", message: "Read-only mode cannot be modified via HTTP" },
+              { code: "unknown_agent", message: `Unknown agentId: ${parsed.data.selectedAgentId}` },
               auth.corsOrigin,
             );
             return;
           }
-          const cleanOpts: Record<string, string> = {};
-          for (const [k, v] of Object.entries(parsed.data.agentSessionOptions)) {
-            if (v.trim()) cleanOpts[k] = v.trim();
+          const cliError = selected.transport === "cli" && cliOptionsError(parsed.data.agentSessionOptions);
+          if (cliError) {
+            sendJson(res, 400, {code: "forbidden_option", message: cliError}, auth.corsOrigin);
+            return;
           }
-          if (Object.keys(cleanOpts).length > 0) {
-            nextAgentSessionOptions[parsed.data.selectedAgentId] = cleanOpts;
-          } else {
-            delete nextAgentSessionOptions[parsed.data.selectedAgentId];
+          const nextAgentSessionOptions = { ...(current.agentSessionOptions ?? {}) };
+          if (parsed.data.agentSessionOptions !== undefined) {
+            const forbiddenKey = Object.keys(parsed.data.agentSessionOptions).find(
+              (k) => k.toLowerCase() === "mode",
+            );
+            if (forbiddenKey) {
+              sendJson(
+                res,
+                400,
+                { code: "forbidden_option", message: "Read-only mode cannot be modified via HTTP" },
+                auth.corsOrigin,
+              );
+              return;
+            }
+            const cleanOpts: Record<string, string> = {};
+            for (const [k, v] of Object.entries(parsed.data.agentSessionOptions)) {
+              if (v.trim()) cleanOpts[k] = v.trim();
+            }
+            if (Object.keys(cleanOpts).length > 0) {
+              nextAgentSessionOptions[parsed.data.selectedAgentId] = cleanOpts;
+            } else {
+              delete nextAgentSessionOptions[parsed.data.selectedAgentId];
+            }
           }
-        }
-        config = {
-          ...config,
-          selectedAgentId: parsed.data.selectedAgentId,
-          agentSessionOptions: nextAgentSessionOptions,
-        };
-        if (!options.config) {
-          await saveConfig(config);
-        }
-        sendJson(
-          res,
-          200,
-          {
-            ok: true,
-            selectedAgentId: config.selectedAgentId,
-            agentSessionOptions: config.agentSessionOptions ?? {},
-          },
-          auth.corsOrigin,
-        );
+          const changes = {
+            selectedAgentId: parsed.data.selectedAgentId,
+            agentSessionOptions: nextAgentSessionOptions,
+          };
+          if (disk) await saveConfig({ ...disk.stored, ...changes });
+          config = { ...current, ...changes };
+          sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              selectedAgentId: config.selectedAgentId,
+              agentSessionOptions: config.agentSessionOptions ?? {},
+            },
+            auth.corsOrigin,
+          );
+        });
+        configWrites = update.catch(() => {});
+        await update;
         return;
       }
 
@@ -532,7 +562,7 @@ export async function startBridgeServer(
 
       if (method === "GET" && pathname === "/api/runs/latest") {
         const issueKey = url.searchParams.get("issueKey") ?? "";
-        const run = latestRunByIssue.get(issueKey);
+        const run = latestRunByIssue.get(issueKey.toLowerCase());
         if (!run) {
           sendJson(res, 200, { found: false }, auth.corsOrigin);
           return;
@@ -556,16 +586,12 @@ export async function startBridgeServer(
       // Attach SSE to an existing running run by issueKey (B1)
       if (method === "GET" && pathname === "/api/runs/stream") {
         const issueKey = url.searchParams.get("issueKey") ?? "";
-        const existing = latestRunByIssue.get(issueKey);
+        const existing = latestRunByIssue.get(issueKey.toLowerCase());
         if (!existing || existing.status !== "running") {
           sendJson(res, 404, { code: "not_running", message: "No active run for issueKey" }, auth.corsOrigin);
           return;
         }
         attachSseSubscriber(existing, res, auth.corsOrigin);
-        writeSseEvent(res, existing.startedEvent);
-        if (existing.lastRepoEvent) writeSseEvent(res, existing.lastRepoEvent);
-        if (existing.lastPresearchEvent) writeSseEvent(res, existing.lastPresearchEvent);
-        if (existing.lastProgressEvent) writeSseEvent(res, existing.lastProgressEvent);
         return;
       }
 
@@ -574,7 +600,7 @@ export async function startBridgeServer(
         const run = body.runId
           ? runsById.get(body.runId)
           : body.issueKey
-            ? latestRunByIssue.get(body.issueKey)
+            ? latestRunByIssue.get(body.issueKey.toLowerCase())
             : undefined;
         if (run && run.status === "running") {
           run.abortController.abort();
@@ -603,15 +629,16 @@ export async function startBridgeServer(
         const reqData = parsed.data;
         const issue = reqData.issueSnapshot;
 
+        if (issue.key.toLowerCase() !== `${issue.owner}/${issue.repo}#${issue.number}`.toLowerCase()) {
+          sendJson(res, 400, {code: "bad_request", message: "Issue key does not match its repository and number"}, auth.corsOrigin);
+          return;
+        }
+
         // B1 + H2: Single-flight per issueKey. If this issue already has an active run,
         // attach the new SSE subscriber and replay latest state instead of starting a duplicate run.
-        const activeRun = latestRunByIssue.get(issue.key);
+        const activeRun = latestRunByIssue.get(issue.key.toLowerCase());
         if (activeRun && activeRun.status === "running") {
           attachSseSubscriber(activeRun, res, auth.corsOrigin);
-          writeSseEvent(res, activeRun.startedEvent);
-          if (activeRun.lastRepoEvent) writeSseEvent(res, activeRun.lastRepoEvent);
-          if (activeRun.lastPresearchEvent) writeSseEvent(res, activeRun.lastPresearchEvent);
-          if (activeRun.lastProgressEvent) writeSseEvent(res, activeRun.lastProgressEvent);
           return;
         }
 
@@ -634,7 +661,9 @@ export async function startBridgeServer(
         }
 
         const runId = crypto.randomUUID();
-        const startedEvent: AnalyzeSseEvent = {
+        const startedAt = Date.now();
+        const startedEvent: RunRecord["startedEvent"] = {
+          startedAt,
           type: "run_started",
           runId,
           issueKey: issue.key,
@@ -648,17 +677,19 @@ export async function startBridgeServer(
           abortController: new AbortController(),
           subscribers: new Set(),
           startedEvent,
+          readFiles: [],
+          filesReadCount: 0,
           updatedAt: Date.now(),
         };
         runsById.set(runId, run);
-        latestRunByIssue.set(issue.key, run);
+        latestRunByIssue.set(issue.key.toLowerCase(), run);
 
         attachSseSubscriber(run, res, auth.corsOrigin);
-        const startedAt = Date.now();
-        broadcast(run, startedEvent);
+
 
         void (async () => {
           const signal = run.abortController.signal;
+          let snapshotPath: string | undefined;
           try {
             assertNotAborted(signal);
 
@@ -692,6 +723,7 @@ export async function startBridgeServer(
                   owner: issue.owner,
                   repo: issue.repo,
                   issueNumber: issue.number,
+                  activeSnapshotPaths,
                   sourcePath: chosenCandidate.path,
                   mode: "local_snapshot",
                   remoteName: chosenCandidate.remoteName,
@@ -706,6 +738,7 @@ export async function startBridgeServer(
                   owner: issue.owner,
                   repo: issue.repo,
                   issueNumber: issue.number,
+                  activeSnapshotPaths,
                   sourcePath: resolved.cachedPath,
                   mode: "cached_clone",
                 });
@@ -720,6 +753,7 @@ export async function startBridgeServer(
               }
             }
 
+            if (repoContext.mode !== "issue_only") snapshotPath = repoContext.snapshotPath;
             assertNotAborted(signal);
             broadcast(run, { type: "repo_resolved", repoContext });
 
@@ -889,6 +923,10 @@ export async function startBridgeServer(
               }
             }
             run.subscribers.clear();
+            if (snapshotPath) {
+              activeSnapshotPaths.delete(snapshotPath);
+              void pruneSnapshots(activeSnapshotPaths).catch(() => {});
+            }
           }
         })();
         return;
@@ -896,12 +934,13 @@ export async function startBridgeServer(
 
       sendJson(res, 404, { code: "not_found", message: `Unknown route: ${method} ${pathname}` }, auth.corsOrigin);
     } catch (err) {
-      sendJson(
-        res,
-        500,
-        { code: "internal_error", message: err instanceof Error ? err.message : String(err) },
-        auth.corsOrigin,
-      );
+      if (res.destroyed || res.writableEnded) return;
+      if (res.headersSent) { res.end(); return; }
+      const badUrl = err instanceof TypeError && (err as NodeJS.ErrnoException).code === "ERR_INVALID_URL";
+      sendJson(res, badUrl ? 400 : 500, {
+        code: badUrl ? "bad_request" : "internal_error",
+        message: err instanceof Error ? err.message : String(err),
+      }, corsOrigin);
     }
   });
 

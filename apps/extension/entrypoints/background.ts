@@ -75,6 +75,7 @@ export default defineBackground(() => {
     chrome.runtime
       .sendMessage({
         type: "TAB_ISSUE_NAVIGATED",
+        windowId: tab.windowId,
         tabId,
         url: changeInfo.url,
         issueKey: parsed?.key ?? null,
@@ -95,6 +96,7 @@ export default defineBackground(() => {
         chrome.runtime
           .sendMessage({
             type: "TAB_ISSUE_NAVIGATED",
+            windowId: tab.windowId,
             tabId,
             url: tab.url,
             issueKey: parsed.key,

@@ -164,7 +164,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       const actual = await fetchBridgeHealth(settings.bridgeUrl, settings.token);
       setConnectionFailed(false);
-      setLiveHealth(previous => previous && ({ ...previous, agents: actual.agents }));
+      setLiveHealth(actual);
+      onHealthRead(actual);
       const count = actual.agents.filter(agent => agent.available).length;
       setInstallFeedback(count ? `检测到 ${count} 个可用 Agent，可在上方选择。` : "尚未检测到 Agent。请确认安装命令在 Bridge 的 PATH 中可用。");
     } catch {
@@ -531,6 +532,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   为防止浏览器侧修改本机命令与路径，请在本地编辑配置文件：
                 </div>
                 <div className="code-box">{liveHealth.configPath}</div>
+                <button type="button" className="btn btn-xs" disabled={!paired || checkingInstalls || testing}
+                  onClick={() => void checkInstalls()}>
+                  <IconSync size={11} /> {checkingInstalls ? "正在检测…" : "重新检测配置"}
+                </button>
+                <div role="status" className="field-hint">{installFeedback}</div>
 
                 <div className="field">
                   <label>GitHub CLI (gh) 状态</label>

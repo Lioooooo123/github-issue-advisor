@@ -6,17 +6,6 @@ export interface SecurityOptions {
   port: number;
   token: string;
   nativeToken?: string;
-  allowedOrigins?: string[];
-}
-
-export function getAllowedOrigins(extra?: string[]): Set<string> {
-  const set = new Set<string>([`chrome-extension://${FIXED_EXTENSION_ID}`]);
-  if (extra) {
-    for (const o of extra) {
-      if (o.trim()) set.add(o.trim());
-    }
-  }
-  return set;
 }
 
 export function timingSafeTokenEqual(expected: string, actual: string): boolean {
@@ -57,9 +46,8 @@ export function validateRequestSecurity(
   }
 
   const origin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : undefined;
-  const allowedOrigins = getAllowedOrigins(opts.allowedOrigins);
   if (origin !== undefined) {
-    if (!allowedOrigins.has(origin)) {
+    if (origin !== `chrome-extension://${FIXED_EXTENSION_ID}`) {
       return {
         ok: false,
         statusCode: 403,

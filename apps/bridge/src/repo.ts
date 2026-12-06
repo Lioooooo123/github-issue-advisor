@@ -18,6 +18,20 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+const locks = new Map<string, Promise<unknown>>();
+
+async function withLock<T>(key: string, action: () => Promise<T>): Promise<T> {
+  const normalized = key.toLowerCase();
+  const previous = locks.get(normalized) ?? Promise.resolve();
+  const current = previous.catch(() => {}).then(action);
+  locks.set(normalized, current);
+  try {
+    return await current;
+  } finally {
+    if (locks.get(normalized) === current) locks.delete(normalized);
+  }
+}
+
 export function normalizeGitHubRemoteUrl(
   rawUrl: string,
 ): { owner: string; repo: string; slug: string } | null {
@@ -119,7 +133,7 @@ async function readGitCurrentBranch(repoDir: string): Promise<string | undefined
 export class RepoResolver {
   // slug (lowercase "owner/repo") -> RepoCandidate[]
   private index = new Map<string, RepoCandidate[]>();
-  private hasScanned = false;
+  private rootsSignature?: string;
 
   async scanRoots(roots: string[]): Promise<void> {
     const nextIndex = new Map<string, RepoCandidate[]>();
@@ -177,7 +191,7 @@ export class RepoResolver {
     }
 
     this.index = nextIndex;
-    this.hasScanned = true;
+    this.rootsSignature = JSON.stringify(roots);
   }
 
   getCachedRepoDir(owner: string, repo: string): string {
@@ -230,11 +244,13 @@ export class RepoResolver {
     }
 
     // 2. Check local scan index (scan lazily, rescan once on miss)
-    if (!this.hasScanned) {
+    const needsScan = this.rootsSignature !== JSON.stringify(config.scanRoots);
+    if (needsScan) {
       await this.scanRoots(config.scanRoots);
     }
     let indexed = this.index.get(slug) ?? [];
-    if (indexed.length === 0 && candidates.length === 0 && config.scanRoots.length > 0) {
+    const stillPresent = await Promise.all(indexed.map(c => fs.stat(path.join(c.path, ".git")).then(() => true, () => false)));
+    if (stillPresent.includes(false) || (!needsScan && !indexed.length && !candidates.length && config.scanRoots.length)) {
       await this.scanRoots(config.scanRoots);
       indexed = this.index.get(slug) ?? [];
     }
@@ -389,14 +405,24 @@ export async function discardSnapshot(snapshotPath: string): Promise<void> {
  * Creates or reuses an isolated read-only git snapshot scoped to a specific issue (`__<issueNumber>`)
  * so concurrent runs on different issues of the same repo never collide (H2).
  */
-export async function prepareIsolatedSnapshot(params: {
+interface SnapshotOptions {
   owner: string;
   repo: string;
   issueNumber: number;
   sourcePath: string;
   mode: "local_snapshot" | "cached_clone";
   remoteName?: string;
-}): Promise<RepoContext> {
+  activeSnapshotPaths?: Set<string>;
+}
+
+export async function prepareIsolatedSnapshot(params: SnapshotOptions): Promise<RepoContext> {
+  const prepare = () => prepareSnapshot(params);
+  return params.mode === "cached_clone"
+    ? withLock(`repo:${params.owner}/${params.repo}`, prepare)
+    : prepare();
+}
+
+async function prepareSnapshot(params: SnapshotOptions): Promise<RepoContext> {
   const { owner, repo, issueNumber, sourcePath, mode, remoteName } = params;
 
   // For cached clones, silently try a fast 10s shallow fetch before snapshotting
@@ -425,38 +451,45 @@ export async function prepareIsolatedSnapshot(params: {
   // Scope snapshot exclusively to this issue number so concurrent runs never delete each other's cwd
   const snapshotPath = path.join(
     getSnapshotsDir(),
-    `${owner}__${repo}@${shaShort}__${issueNumber}`,
+    `${owner}__${repo}@${shaShort}__${issueNumber}`.toLowerCase(),
   );
 
-  let reuse = false;
-  try {
-    const stat = await fs.stat(path.join(snapshotPath, ".git"));
-    if (stat.isDirectory() || stat.isFile()) {
-      const cleanCheck = await verifySnapshotClean(snapshotPath);
-      if (cleanCheck.clean) {
-        reuse = true;
-      } else {
-        await discardSnapshot(snapshotPath);
+  await withLock(snapshotPath, async () => {
+    let reuse = false;
+    try {
+      const stat = await fs.stat(path.join(snapshotPath, ".git"));
+      if (stat.isDirectory() || stat.isFile()) {
+        const cleanCheck = await verifySnapshotClean(snapshotPath);
+        if (cleanCheck.clean) {
+          reuse = true;
+        } else {
+          await discardSnapshot(snapshotPath);
+        }
       }
+    } catch {
+      // snapshot does not exist yet
     }
-  } catch {
-    // snapshot does not exist yet
-  }
 
-  if (!reuse) {
-    await fs.rm(snapshotPath, { recursive: true, force: true });
-    // Use --no-hardlinks for cached clones so re-cloning cache never breaks snapshot objects
-    const cloneArgs =
-      mode === "cached_clone"
-        ? ["clone", "--no-hardlinks", "--no-checkout", sourcePath, snapshotPath]
-        : ["clone", "--shared", "--no-checkout", sourcePath, snapshotPath];
-    await execFileAsync("git", cloneArgs, { timeout: 30_000 });
-    await execFileAsync(
-      "git",
-      ["-c", "core.fsmonitor=false", "-C", snapshotPath, "checkout", "--detach", sha],
-      { timeout: 30_000 },
-    );
-  }
+    if (!reuse) {
+      await fs.rm(snapshotPath, { recursive: true, force: true });
+      // Use --no-hardlinks for cached clones so re-cloning cache never breaks snapshot objects
+      const cloneArgs =
+        mode === "cached_clone"
+          ? ["clone", "--no-hardlinks", "--no-checkout", sourcePath, snapshotPath]
+          : ["clone", "--shared", "--no-checkout", sourcePath, snapshotPath];
+      await execFileAsync("git", cloneArgs, { timeout: 30_000 });
+      await execFileAsync(
+        "git",
+        ["-c", "core.fsmonitor=false", "-C", snapshotPath, "checkout", "--detach", sha],
+        { timeout: 30_000 },
+      );
+    }
+
+    const now = new Date();
+    await fs.utimes(snapshotPath, now, now);
+    params.activeSnapshotPaths?.add(snapshotPath);
+  });
+  await pruneSnapshots(params.activeSnapshotPaths, 20, snapshotPath).catch(() => {});
 
   return {
     mode,
@@ -472,6 +505,36 @@ export async function prepareIsolatedSnapshot(params: {
   };
 }
 
+export async function pruneSnapshots(activeSnapshotPaths = new Set<string>(), maxSnapshots = 20, justPrepared?: string): Promise<void> {
+  const root = getSnapshotsDir();
+  const entries = await fs.readdir(root, { withFileTypes: true });
+  const snapshots = await Promise.all(entries.map(async entry => {
+    const match = /^(.+__.+)@[a-f0-9]+__(\d+)$/i.exec(entry.name);
+    if (!entry.isDirectory() || !match) return null;
+    const dir = path.join(root, entry.name);
+    const stat = await fs.stat(dir).catch(() => null);
+    return stat && {dir, issue: (match[1] + "#" + match[2]).toLowerCase(), time: stat.mtimeMs};
+  }));
+  const sorted = snapshots.filter(s => s !== null).sort((a, b) => b.time - a.time || b.dir.localeCompare(a.dir));
+  const protectedPath = (dir: string) => dir.toLowerCase() === justPrepared?.toLowerCase() ||
+    [...activeSnapshotPaths].some(active => path.resolve(active).toLowerCase() === dir.toLowerCase());
+  let remaining = maxSnapshots - sorted.filter(s => protectedPath(s.dir)).length;
+  const seen = new Set<string>();
+  for (const snapshot of sorted) {
+    const superseded = seen.has(snapshot.issue);
+    seen.add(snapshot.issue);
+    if (protectedPath(snapshot.dir)) continue;
+    if (!superseded && remaining > 0) {
+      remaining--;
+      continue;
+    }
+    await withLock(snapshot.dir, async () => {
+      const current = await fs.stat(snapshot.dir).catch(() => null);
+      if (current?.mtimeMs === snapshot.time && !protectedPath(snapshot.dir)) await discardSnapshot(snapshot.dir);
+    });
+  }
+}
+
 export function buildIssueOnlyRepoContext(owner: string, repo: string): RepoContext {
   return {
     mode: "issue_only",
@@ -481,12 +544,19 @@ export function buildIssueOnlyRepoContext(owner: string, repo: string): RepoCont
   };
 }
 
-export async function cloneRepoToCache(params: {
+interface CloneOptions {
   owner: string;
   repo: string;
   signal?: AbortSignal;
   onProgress?: (line: string) => void;
-}): Promise<{ cachedPath: string; branch?: string }> {
+}
+
+export function cloneRepoToCache(params: CloneOptions): Promise<{ cachedPath: string; branch?: string }> {
+  return withLock(`repo:${params.owner}/${params.repo}`, () => cloneToCache(params));
+}
+
+async function cloneToCache(params: CloneOptions) {
+  if (params.signal?.aborted) throw new Error("Clone cancelled");
   const { owner, repo, signal, onProgress } = params;
   if (!REPO_SLUG_REGEX.test(owner) || !REPO_SLUG_REGEX.test(repo)) {
     throw new Error("Invalid repository owner or name");

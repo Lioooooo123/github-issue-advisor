@@ -12,7 +12,11 @@ process.stdin.on("data", (chunk) => {
   const size = littleEndian ? input.readUInt32LE() : input.readUInt32BE();
   if (!size || size > 128 || input.length > size + 4) process.exit(1);
   if (input.length < size + 4) return;
-  if (JSON.parse(input.subarray(4).toString()).type !== "pair") process.exit(1);
+  try {
+    if (JSON.parse(input.subarray(4).toString())?.type !== "pair") process.exit(1);
+  } catch {
+    process.exit(1);
+  }
   process.stdin.destroy();
   const socket = connect(socketPath);
   socket.setTimeout(3000, () => socket.destroy(new Error("Pairing timed out")));

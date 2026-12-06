@@ -1,9 +1,16 @@
+import { ChildProcess, spawn } from "node:child_process";
+import { PassThrough } from "node:stream";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { runCliAnalysis } from "../cli-client.js";
 import { getBuiltinAgentSpecs } from "../config.js";
+
+vi.mock("node:child_process", async importOriginal => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return {...actual, spawn: vi.fn(actual.spawn)};
+});
 
 const preset = getBuiltinAgentSpecs().find(agent => agent.id === "claude-cli")!;
 
@@ -77,4 +84,29 @@ it("points users back to model settings when the CLI rejects their chosen model"
     issueKey: "sample/demo#1", snapshotPath: "", promptText: "test", timeoutMs: 5000,
     sessionOptions: { model: "unavailable" }, checkSnapshotAfterPrompt: async () => null,
   })).rejects.toMatchObject({code: "agent_model_unavailable", message: expect.stringContaining("unavailable")});
+});
+
+it("reports a missing executable even when spawn never emits close", async () => {
+  const child = Object.assign(new ChildProcess(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+  });
+  vi.mocked(spawn).mockImplementationOnce(() => {
+    process.nextTick(() => child.emit("error", Object.assign(new Error("missing"), {code: "ENOENT"})));
+    return child;
+  });
+  await expect(runCliAnalysis({spec: {...preset, command: path.join(tmpRoot, "absent")},
+    issueKey: "a/b#1", snapshotPath: "", promptText: "first", timeoutMs: 60_000,
+    checkSnapshotAfterPrompt: async () => null})).rejects.toMatchObject({code: "agent_not_found"});
+}, 1500);
+
+it("repairs invalid JSON once with prior output and preserves the original environment", async () => {
+  const script = "const input=require('fs').readFileSync(0,'utf8');console.log(input.includes('broken-output') && process.env.REPAIR_TEST && process.env.PATH ? JSON.stringify({summary:'fixed',steps:[{id:'s',text:'ok'}]}) : 'broken-output')";
+  const check = vi.fn(async () => null);
+  const repairing = vi.fn();
+  const output = await runCliAnalysis({spec: {...preset, command: process.execPath, args: ["-e", script], env: {REPAIR_TEST: "1"}},
+    issueKey: "a/b#1", snapshotPath: "", promptText: "first", timeoutMs: 5000,
+    checkSnapshotAfterPrompt: check, callbacks: {onRepairing: repairing}});
+  expect(output.result.summary).toBe("fixed");
+  expect(check).toHaveBeenCalledOnce();
+  expect(repairing).toHaveBeenCalledOnce();
 });

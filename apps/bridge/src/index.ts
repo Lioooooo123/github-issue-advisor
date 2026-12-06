@@ -21,7 +21,11 @@ async function main() {
   console.log("=======================================================");
   console.log("");
 
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    setTimeout(() => process.exit(1), 3000).unref();
     console.log("\nShutting down Bridge...");
     await stopPairing?.();
     await handle.close();

@@ -82,6 +82,7 @@ export async function updateSelectedAgent(
     payload.agentSessionOptions = agentSessionOptions;
   }
   const resp = await fetch(`${normalizeBaseUrl(baseUrl)}/api/config`, {
+    signal: AbortSignal.timeout(10000),
     method: "PUT",
     headers: authHeaders(token, true),
     body: JSON.stringify(payload),
@@ -111,6 +112,7 @@ export async function fetchIssueFromBridge(
   locator: { owner: string; repo: string; number: number },
 ): Promise<IssueSnapshot> {
   const resp = await fetch(`${normalizeBaseUrl(baseUrl)}/api/issue`, {
+    signal: AbortSignal.timeout(20000),
     method: "POST",
     headers: authHeaders(token, true),
     body: JSON.stringify(locator),
@@ -125,6 +127,7 @@ export async function resolveRepo(
   locator: { owner: string; repo: string },
 ): Promise<RepoResolveResponse> {
   const resp = await fetch(`${normalizeBaseUrl(baseUrl)}/api/repo/resolve`, {
+    signal: AbortSignal.timeout(15000),
     method: "POST",
     headers: authHeaders(token, true),
     body: JSON.stringify(locator),
@@ -163,19 +166,20 @@ async function consumeSseStream(
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let idx: number;
-    while ((idx = buffer.indexOf("\n\n")) !== -1) {
-      const block = buffer.slice(0, idx);
-      buffer = buffer.slice(idx + 2);
-      processBlock(block);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let delimiter: RegExpExecArray | null;
+      while ((delimiter = /\r?\n\r?\n/.exec(buffer))) {
+        processBlock(buffer.slice(0, delimiter.index));
+        buffer = buffer.slice(delimiter.index + delimiter[0].length);
+      }
     }
-  }
-  if (buffer.trim()) {
-    processBlock(buffer);
+    processBlock(buffer + decoder.decode());
+  } finally {
+    reader.releaseLock();
   }
 }
 
@@ -219,6 +223,7 @@ export async function cancelRepoClone(
   locator: { owner: string; repo: string },
 ): Promise<void> {
   await fetch(`${normalizeBaseUrl(baseUrl)}/api/repo/clone/cancel`, {
+    signal: AbortSignal.timeout(5000),
     method: "POST",
     headers: authHeaders(token, true),
     body: JSON.stringify(locator),
@@ -272,6 +277,7 @@ export async function cancelAnalysis(
   params: { runId?: string; issueKey?: string },
 ): Promise<void> {
   await fetch(`${normalizeBaseUrl(baseUrl)}/api/analyze/cancel`, {
+    signal: AbortSignal.timeout(5000),
     method: "POST",
     headers: authHeaders(token, true),
     body: JSON.stringify(params),
@@ -293,7 +299,7 @@ export interface LatestRunResponse {
     supplement: string | null;
   } | null;
   error?: {
-    code: string;
+    code: Extract<AnalyzeSseEvent, {type: "error"}>["code"];
     message: string;
     hint?: string;
   } | null;

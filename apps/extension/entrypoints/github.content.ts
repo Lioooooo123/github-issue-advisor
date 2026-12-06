@@ -25,7 +25,9 @@ export default defineContentScript({
       },
     });
 
-    const observer = new MutationObserver(() => {
+    let queued = false;
+    const syncAfterMutation = () => {
+      queued = false;
       const parsed = parseGitHubIssueUrl(window.location.href);
       if (!parsed) {
         if (document.getElementById(TRIGGER_BUTTON_ID)) syncer.removeExistingButtons();
@@ -37,6 +39,11 @@ export default defineContentScript({
       ) {
         void syncer.syncButton();
       }
+    };
+    const observer = new MutationObserver(() => {
+      if (queued) return;
+      queued = true;
+      requestAnimationFrame(syncAfterMutation);
     });
     observer.observe(document.documentElement, { childList: true, subtree: true });
 

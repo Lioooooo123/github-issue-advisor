@@ -346,3 +346,13 @@ describe("buildAnalysisPrompt & formatAnalysisAsMarkdown", () => {
     expect(comment).not.toContain("是否为多副本？");
   });
 });
+
+it("selects the latest schema-valid object across prose and fences and normalizes nullable fields", () => {
+  const raw = { summary: "latest", referencedFiles: [{path: "a", note: null}],
+    steps: [{id: "s", text: "x", change: null, codeRefs: ["42", 0, -1, ""].map(line => ({path: "a", line}))}],
+    removedSteps: null, openQuestions: null };
+  const text = ['```json', '{"summary":"old","steps":[{"id":"s","text":"old"}]}', '```', JSON.stringify(raw), '{"metadata":true}'].join("\n");
+  expect(parseAnalysisResult(text)).toMatchObject({ok: true, data: { summary: "latest",
+    referencedFiles: [{note: ""}], removedSteps: [], openQuestions: [],
+    steps: [{change: undefined, codeRefs: [42, null, null, null].map(line => ({line}))}] }});
+});

@@ -7,16 +7,19 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agent, methods, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
 import { FIXED_EXTENSION_ID, type IssueSnapshot } from "@issue-advisor/shared";
-import { decideReadOnlyPermission } from "../acp-client.js";
+import { AcpClientPool, decideReadOnlyPermission } from "../acp-client.js";
 import {
+  getConfigPath, getSnapshotsDir, getBuiltinAgentSpecs,
   detectExistingDefaultRoots,
   expandHomePath,
   getAllAgentSpecs,
   loadOrCreateConfig,
   type BridgeConfigFile,
 } from "../config.js";
+import { fetchIssueViaRest } from "../issue.js";
 import { runPresearch } from "../presearch.js";
 import {
+  pruneSnapshots,
   RepoResolver,
   normalizeGitHubRemoteUrl,
   parseGitConfigRemotes,
@@ -125,6 +128,108 @@ describe("Bridge unit tests", () => {
       process.env.ISSUE_ADVISOR_HOME = prevHome;
     }
     await fs.rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("leaves malformed config untouched and preserves external edits during HTTP updates", async () => {
+    await loadOrCreateConfig();
+    const file = getConfigPath();
+    await fs.writeFile(file, "{broken");
+    await expect(loadOrCreateConfig()).rejects.toThrow(file);
+    expect(await fs.readFile(file, "utf8")).toBe("{broken");
+    await fs.writeFile(file, "{}");
+    const bridge = await startBridgeServer({port: 0, token: "test"});
+    try {
+      const edited = {scanRoots: ["~/workspace"], repoOverrides: {"a/b": "~/workspace/a"},
+        customAgents: {local: {label: "Local", command: "agent", args: ["--acp"]}}, userNote: "keep"};
+      await fs.writeFile(file, JSON.stringify(edited));
+      const results = await Promise.all(["opencode", "devin"].map(selectedAgentId =>
+        fetch('http://127.0.0.1:' + bridge.port + '/api/config', {method: "PUT", headers: {authorization: "Bearer test"},
+          body: JSON.stringify({selectedAgentId, agentSessionOptions: {model: "example"}})})));
+      expect(results.map(r => r.status)).toEqual([200, 200]);
+      expect(JSON.parse(await fs.readFile(file, "utf8"))).toMatchObject({...edited,
+        agentSessionOptions: {opencode: {model: "example"}, devin: {model: "example"}}});
+    } finally { await bridge.close(); }
+  });
+
+  it("keeps the ten newest REST comments when the final page has only one", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async url => {
+      const page = new URL(String(url)).searchParams.get("page");
+      if (!page) return Response.json({title: "Issue", comments: 61});
+      const ids = page === "3" ? [61] : Array.from({length: 30}, (_, i) => 31 + i);
+      return Response.json(ids.map(id => ({id, body: "comment " + id})));
+    });
+    try {
+      const issue = await fetchIssueViaRest("a", "b", 1);
+      expect(issue.comments.map(c => c.id)).toEqual(Array.from({length: 10}, (_, i) => String(i + 52)));
+      expect(issue.truncated).toBe(true);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it("resolves bare filenames and provides CLI matches with surrounding lines", async () => {
+    const dir = path.join(tmpRoot, "source");
+    await createSampleGitRepo(dir);
+    const issue = {...makeIssue(1), title: "session.ts", body: "getSession"};
+    const result = await runPresearch(dir, issue, []);
+    expect(result.candidates[0]).toMatchObject({path: "src/auth/session.ts", matchedTerms: expect.arrayContaining(["session.ts"]),
+      sampleLines: expect.arrayContaining([{line: 3, text: expect.stringContaining("sessions.get")}])});
+    const verified = await verifyAndEnrichResult({summary: "x", steps: [{id: "s", text: "x",
+      codeRefs: ["src\\auth\\session.ts:2", "src/auth/session.ts#L2"].map(path => ({path}))}],
+      referencedFiles: [], openQuestions: [], removedSteps: [], changeNote: null},
+      {mode: "local_snapshot", owner: "a", repo: "b", snapshotPath: dir}, []);
+    expect(verified.steps[0]?.codeRefs.map(r => [r.path,r.line,r.verified])).toEqual(
+      Array(2).fill(["src/auth/session.ts", 2, true]));
+  });
+
+  it("rescans when a local repo moves or scan roots change", async () => {
+    const dir = path.join(tmpRoot, "one");
+    await createSampleGitRepo(dir);
+    const resolver = new RepoResolver();
+    vi.spyOn(resolver, "queryRemoteRepoMetadata").mockResolvedValue({});
+    const cfg = {...await loadOrCreateConfig(), scanRoots: [tmpRoot]};
+    const resolve = () => resolver.resolve("acme","sample-app",cfg);
+    expect((await resolve()).selectedPath).toBe(await fs.realpath(dir));
+    const moved = path.join(tmpRoot, "two");
+    await fs.rename(dir, moved);
+    expect((await resolve()).selectedPath).toBe(await fs.realpath(moved));
+    cfg.scanRoots = [];
+    expect((await resolve()).status).toBe("not_found");
+  });
+
+  it("prunes superseded and excess snapshots while preserving active paths", async () => {
+    await loadOrCreateConfig();
+    const root = getSnapshotsDir();
+    const names = ["a__b@aaaaaaa__1", "a__b@bbbbbbb__1", "a__b@ccccccc__1", "a__b@ddddddd__2", "a__b@eeeeeee__3"];
+    for (const [i, name] of names.entries()) {
+      const dir = path.join(root,name);
+      await fs.mkdir(dir);
+      await fs.utimes(dir, 100 + i, 100 + i);
+    }
+    await pruneSnapshots(new Set([path.join(root,names[0]!)]), 3);
+    expect((await fs.readdir(root)).sort()).toEqual([names[0],names[3],names[4]]);
+  });
+
+  it.each(["initialize", "probe"])("replaces a hung %s transport on the next probe", async phase => {
+    let starts = 0;
+    const pool = new AcpClientPool({initializeTimeoutMs: 100, probeTimeoutMs: 100, transportFactory: () => {
+      const hang = ++starts === 1;
+      return {target: agent({name: "test"})
+        .onRequest(methods.agent.initialize, async () => {
+          if (hang && phase === "initialize") await new Promise(() => {});
+          return {protocolVersion: PROTOCOL_VERSION, agentCapabilities: {}};
+        })
+        .onRequest(methods.agent.session.new, async () => {
+          if (hang && phase === "probe") await new Promise(() => {});
+          return {sessionId: "probe"};
+        })};
+    }});
+    try {
+      const spec = getBuiltinAgentSpecs()[0]!;
+      await expect(pool.probeAgentOptions(spec)).rejects.toThrow();
+      await expect(pool.probeAgentOptions(spec)).resolves.toMatchObject({agentId: spec.id});
+      expect(starts).toBe(2);
+    } finally { pool.disposeAll(); }
   });
 
   it("normalizes SSH/HTTPS GitHub remote URLs and resolves fork upstream SHA over origin (M5)", async () => {
@@ -974,6 +1079,10 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
     let lastCwd = "";
     let promptCount = 0;
 
+    let announceRead!: () => void;
+    let resumePrompt!: () => void;
+    const read = new Promise<void>(resolve => { announceRead = resolve; });
+    const resume = new Promise<void>(resolve => { resumePrompt = resolve; });
     const telemetryAgent = agent({ name: "telemetry-agent" })
       .onRequest(methods.agent.initialize, () => ({
         protocolVersion: PROTOCOL_VERSION,
@@ -1061,6 +1170,10 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
             kind: "think",
           },
         });
+        if (promptCount === 1) {
+          announceRead();
+          await resume;
+        }
         await clientCtx.notify(methods.client.session.update, {
           sessionId: params.sessionId,
           update: {
@@ -1100,7 +1213,20 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
       headers,
       body: JSON.stringify({ issueSnapshot }),
     });
-    const ev1 = await parseSseEvents(r1);
+    await read;
+    const [reattached, joined] = await Promise.all([
+      fetch(baseUrl + "/api/runs/stream?issueKey=" + encodeURIComponent(issueSnapshot.key), {headers}),
+      fetch(baseUrl + "/api/analyze", {method: "POST", headers, body: JSON.stringify({issueSnapshot})}),
+    ]).finally(resumePrompt);
+    const [ev1, ...replays] = await Promise.all([parseSseEvents(r1), parseSseEvents(reattached), parseSseEvents(joined)]);
+    const start = ev1.find(e => e.event === "run_started")?.data;
+    expect(start).toMatchObject({startedAt: expect.any(Number)});
+    for (const replay of replays) {
+      expect(replay[0]?.data).toEqual(start);
+      expect(replay.map(e => e.data)).toContainEqual(expect.objectContaining({
+        type: "tool_activity", filePath: "src/auth/session.ts", filesReadCount: 1,
+      }));
+    }
 
     // Must not have triggered repair turn (promptCount === 1)
     expect(promptCount).toBe(1);

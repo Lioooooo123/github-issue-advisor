@@ -2,6 +2,10 @@ import { z } from "zod";
 
 export const REPO_SLUG_REGEX = /^[A-Za-z0-9._-]+$/;
 
+const nullToDefault = (value: unknown) => value === null ? undefined : value;
+const defaultText = z.preprocess(nullToDefault, z.string().default(""));
+const defaultList = <T extends z.ZodTypeAny>(item: T) => z.preprocess(nullToDefault, z.array(item).default([]));
+
 export const IssueCommentSchema = z.object({
   id: z.string().optional(),
   author: z.string(),
@@ -18,7 +22,7 @@ export const IssueSnapshotSchema = z.object({
   url: z.string().url(),
   title: z.string().min(1),
   body: z.string(),
-  labels: z.array(z.string()).default([]),
+  labels: defaultList(z.string()),
   comments: z.array(IssueCommentSchema).default([]),
   state: z.string().optional(),
   source: z.enum(["gh", "github_api", "dom"]),
@@ -51,7 +55,10 @@ export type CodeSnippet = z.infer<typeof CodeSnippetSchema>;
 
 export const CodeRefSchema = z.object({
   path: z.string().min(1),
-  line: z.number().int().positive().nullable().optional(),
+  line: z.preprocess(value => {
+    const line = typeof value === "string" ? Number(value) : value;
+    return typeof line === "number" && line <= 0 ? null : line;
+  }, z.number().int().positive().nullable().optional()),
   verified: z.boolean().optional(),
   githubUrl: z.string().optional(),
   snippet: CodeSnippetSchema.optional(),
@@ -60,7 +67,7 @@ export type CodeRef = z.infer<typeof CodeRefSchema>;
 
 export const ReferencedFileSchema = z.object({
   path: z.string().min(1),
-  note: z.string().default(""),
+  note: defaultText,
   verified: z.boolean().optional(),
   fromToolCall: z.boolean().optional(),
   githubUrl: z.string().optional(),
@@ -70,24 +77,24 @@ export type ReferencedFile = z.infer<typeof ReferencedFileSchema>;
 export const AnalysisStepSchema = z.object({
   id: z.string().min(1),
   text: z.string().min(1),
-  codeRefs: z.array(CodeRefSchema).default([]),
-  change: z.enum(["unchanged", "modified", "added"]).optional(),
+  codeRefs: defaultList(CodeRefSchema),
+  change: z.preprocess(nullToDefault, z.enum(["unchanged", "modified", "added"]).optional()),
   previousText: z.string().nullable().optional(),
-  reason: z.string().nullable().optional(),
+  reason: z.preprocess(value => value === null ? "" : value, z.string().nullable().optional()),
 });
 export type AnalysisStep = z.infer<typeof AnalysisStepSchema>;
 
 export const RemovedStepSchema = z.object({
   id: z.string().min(1),
   text: z.string().min(1),
-  reason: z.string().default(""),
+  reason: defaultText,
 });
 export type RemovedStep = z.infer<typeof RemovedStepSchema>;
 
 export const OpenQuestionSchema = z.object({
   id: z.string().min(1),
   question: z.string().min(1),
-  whyItMatters: z.string().default(""),
+  whyItMatters: defaultText,
   status: z.enum(["open", "resolved"]).default("open"),
   resolvedBy: z.string().nullable().optional(),
 });
@@ -95,10 +102,10 @@ export type OpenQuestion = z.infer<typeof OpenQuestionSchema>;
 
 export const AnalysisResultSchema = z.object({
   summary: z.string().min(1),
-  referencedFiles: z.array(ReferencedFileSchema).default([]),
+  referencedFiles: defaultList(ReferencedFileSchema),
   steps: z.array(AnalysisStepSchema).min(1),
-  removedSteps: z.array(RemovedStepSchema).default([]),
-  openQuestions: z.array(OpenQuestionSchema).default([]),
+  removedSteps: defaultList(RemovedStepSchema),
+  openQuestions: defaultList(OpenQuestionSchema),
   changeNote: z.string().nullable().default(null),
   untrustedWarning: z.string().nullable().optional(),
 });
@@ -242,6 +249,7 @@ export type AnalyzeErrorCode =
 export type AnalyzeSseEvent =
   | {
       type: "run_started";
+      startedAt?: number;
       runId: string;
       issueKey: string;
       agentId: string;

@@ -1,45 +1,24 @@
 import { AnalysisResultSchema, type AnalysisResult } from "./types.js";
 
-/**
- * Extracts the outermost valid JSON object from raw LLM/Agent output.
- * Handles fenced ```json blocks, leading prose, or trailing notes.
- */
-export function extractJsonObject(rawText: string): unknown {
+function collectObjects(rawText: string) {
   const trimmed = rawText.trim();
-  if (!trimmed) {
-    throw new Error("Empty model output");
-  }
-
-  // 1. Try direct parse first
-  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+  const objects = new Map<number, unknown>();
+  let lastFenced: unknown;
+  function add(offset: number, text: string) {
+    if (!text.startsWith("{")) return;
     try {
-      return JSON.parse(trimmed);
-    } catch {
-      // fall through to fenced / balanced brace scan
-    }
+      const object: unknown = JSON.parse(text);
+      objects.set(offset, object);
+      return object;
+    } catch { /* Ignore prose and incomplete objects. */ }
   }
-
-  // 2. Try fenced ```json ... ``` blocks (prefer the last valid block in case agent reasoned earlier)
-  const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
-  const fencedCandidates: string[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = fenceRegex.exec(trimmed)) !== null) {
-    if (match[1]) fencedCandidates.push(match[1].trim());
+  if (add(0, trimmed)) return { candidates: [...objects.values()], lastFenced };
+  for (const match of trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    const body = match[1]!.trim();
+    const value = add(match.index! + match[0].indexOf(body), body);
+    if (value) lastFenced = value;
   }
-  for (let i = fencedCandidates.length - 1; i >= 0; i--) {
-    const candidate = fencedCandidates[i]!;
-    try {
-      const parsed = JSON.parse(candidate);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed;
-      }
-    } catch {
-      // continue
-    }
-  }
-
-  // 3. Balanced top-level `{ ... }` scan (collect valid JSON objects, return last valid one)
-  const validObjects: unknown[] = [];
+  // Track offsets so fenced and unfenced answers retain their original order.
   let depth = 0;
   let start = -1;
   let inString = false;
@@ -58,7 +37,7 @@ export function extractJsonObject(rawText: string): unknown {
       continue;
     }
 
-    if (ch === '"') {
+    if (depth > 0 && ch === '"') {
       inString = true;
       continue;
     }
@@ -70,49 +49,38 @@ export function extractJsonObject(rawText: string): unknown {
       if (depth > 0) {
         depth--;
         if (depth === 0 && start !== -1) {
-          const slice = trimmed.slice(start, i + 1);
-          try {
-            const parsed = JSON.parse(slice);
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-              validObjects.push(parsed);
-            }
-          } catch {
-            // ignore non-JSON braces
-          }
+          add(start, trimmed.slice(start, i + 1));
           start = -1;
         }
       }
     }
   }
 
-  if (validObjects.length > 0) {
-    return validObjects[validObjects.length - 1];
-  }
-
-  throw new Error("No valid JSON object found in model output");
+  const candidates = [...objects].sort(([a], [b]) => a - b).map(([, value]) => value);
+  return { candidates, lastFenced };
 }
 
-export function parseAnalysisResult(rawText: string): {
-  ok: true;
-  data: AnalysisResult;
-} | {
-  ok: false;
-  error: string;
-} {
-  try {
-    const obj = extractJsonObject(rawText);
-    const parsed = AnalysisResultSchema.safeParse(obj);
-    if (!parsed.success) {
-      const issues = parsed.error.issues
-        .map((iss) => `${iss.path.join(".") || "(root)"}: ${iss.message}`)
-        .join("; ");
-      return { ok: false, error: `Schema validation failed: ${issues}` };
-    }
-    return { ok: true, data: parsed.data };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : String(err),
-    };
+export function extractJsonCandidates(rawText: string): unknown[] {
+  return collectObjects(rawText).candidates;
+}
+
+function extractionError(rawText: string): string {
+  return rawText.trim() ? "No valid JSON object found in model output" : "Empty model output";
+}
+
+export function extractJsonObject(rawText: string): unknown {
+  const { candidates, lastFenced } = collectObjects(rawText);
+  if (!candidates.length) throw new Error(extractionError(rawText));
+  return lastFenced ?? candidates.at(-1);
+}
+
+export function parseAnalysisResult(rawText: string): { ok: true; data: AnalysisResult } | { ok: false; error: string } {
+  let error: string | undefined;
+  for (const candidate of extractJsonCandidates(rawText).reverse()) {
+    const parsed = AnalysisResultSchema.safeParse(candidate);
+    if (parsed.success) return { ok: true, data: parsed.data };
+    error ??= "Schema validation failed: " + parsed.error.issues
+      .map(issue => (issue.path.join(".") || "(root)") + ": " + issue.message).join("; ");
   }
+  return { ok: false, error: error ?? extractionError(rawText) };
 }

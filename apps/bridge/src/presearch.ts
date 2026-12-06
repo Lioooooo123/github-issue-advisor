@@ -5,7 +5,6 @@ import { promisify } from "node:util";
 import type {
   IssueSnapshot,
   PresearchCandidate,
-  PresearchMatchLine,
   PresearchResult,
 } from "@issue-advisor/shared";
 
@@ -57,7 +56,7 @@ function extractSearchTermsFromText(combined: string): string[] {
   };
 
   // 1. Explicit file paths (e.g. src/auth/session.ts)
-  for (const m of combined.matchAll(/\b(?:[a-zA-Z0-9_.-]+\/)+[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]{1,8}\b/g)) {
+  for (const m of combined.matchAll(/\b(?:[a-zA-Z0-9_.-]+\/)*[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]{1,8}\b/g)) {
     addTerm(m[0], 5);
   }
 
@@ -108,23 +107,25 @@ export async function runPresearch(
     readReadmeExcerpt(snapshotPath),
   ]);
 
+  const includeContext = cliSupplements !== undefined;
   const fileMatches = new Map<
     string,
     { terms: Set<string>; lines: Map<number, string> }
   >();
 
   // A file mentioned by name need not contain its own path.
-  const paths = terms.filter((term) => term.includes("/") && !path.isAbsolute(term) && !term.split("/").includes(".."));
+  const paths = terms.filter((term) => /\.[a-z0-9]{1,8}$/i.test(term) && !path.isAbsolute(term) && !term.split("/").includes(".."));
   const namedFiles = new Set<string>();
   if (paths.length) {
     const { stdout } = await execFileAsync("git", [
-      "-c", "core.fsmonitor=false", "-C", snapshotPath, "--literal-pathspecs",
-      "ls-files", "-z", "--", ...paths,
+      "-c", "core.fsmonitor=false", "-C", snapshotPath,
+      "ls-files", "-z", "--", ...paths.map(p => p.includes("/") ? ":(literal)" + p : ":(glob)**/" + p),
     ], { timeout: 2500, maxBuffer: 2 * 1024 * 1024 }).catch(() => ({ stdout: "" }));
     for (const file of stdout.split("\0")) {
-      if (!paths.includes(file)) continue;
+      const term = paths.find(p => p === file || (!p.includes("/") && file.endsWith("/" + p)));
+      if (!term) continue;
       namedFiles.add(file);
-      fileMatches.set(file, { terms: new Set([file]), lines: new Map() });
+      fileMatches.set(file, { terms: new Set([term]), lines: new Map() });
     }
   }
 
@@ -144,6 +145,7 @@ export async function runPresearch(
             "-F",
             "-I",
             "--max-count=3",
+            ...(includeContext ? ["-C2"] : []),
             "--",
             term,
           ],
@@ -155,7 +157,7 @@ export async function runPresearch(
           if (parts.length < 3) continue;
           const filePath = parts[0]?.trim();
           const lineNum = Number.parseInt(parts[1] ?? "", 10);
-          const snippet = parts.slice(2).join("\0").trim().slice(0, 140);
+          const snippet = parts.slice(2).join("\0").trimEnd().slice(0, 160);
           if (!filePath) continue;
           let entry = fileMatches.get(filePath);
           if (!entry) {
@@ -163,7 +165,7 @@ export async function runPresearch(
             fileMatches.set(filePath, entry);
           }
           entry.terms.add(term);
-          if (Number.isInteger(lineNum) && lineNum > 0 && snippet && entry.lines.size < 4) {
+          if (Number.isInteger(lineNum) && lineNum > 0 && snippet && entry.lines.size < (includeContext ? 15 : 3)) {
             if (!entry.lines.has(lineNum)) {
               entry.lines.set(lineNum, snippet);
             }
@@ -175,34 +177,32 @@ export async function runPresearch(
     }),
   );
 
-  if (cliSupplements) {
-    await Promise.all([...namedFiles].map(async file => {
-      const entry = fileMatches.get(file)!;
-      if (entry.lines.size) return;
-      const prefix = await readSnapshotPrefix(snapshotPath, file);
-      for (const [i, line] of (prefix ?? "").split(/\r?\n/).entries()) {
-        if (line.trim()) entry.lines.set(i + 1, line.trim().slice(0, 140));
-        if (entry.lines.size === 3) break;
-      }
-    }));
-  }
-
-  const candidates: PresearchCandidate[] = Array.from(fileMatches.entries())
+  const ranked = Array.from(fileMatches.entries())
     .sort(([pathA, a], [pathB, b]) =>
       Number(namedFiles.has(pathB)) - Number(namedFiles.has(pathA)) ||
       b.terms.size - a.terms.size || pathA.localeCompare(pathB))
-    .slice(0, 15)
-    .map(([filePath, info]) => {
-      const sampleLines: PresearchMatchLine[] = Array.from(info.lines.entries())
-        .sort((a, b) => a[0] - b[0])
-        .slice(0, 3)
-        .map(([line, text]) => ({ line, text }));
-      return {
-        path: filePath,
-        matchedTerms: Array.from(info.terms),
-        sampleLines,
-      };
-    });
+    .slice(0, 15);
+  let remaining = 10_000;
+  const candidates: PresearchCandidate[] = [];
+  for (const [file, info] of ranked) {
+    if (includeContext && !info.lines.size && namedFiles.has(file)) {
+      const prefix = await readSnapshotPrefix(snapshotPath, file);
+      for (const [i, text] of (prefix ?? "").split(/\r?\n/).entries()) {
+        if (text.trim()) info.lines.set(i + 1, text.slice(0, 160));
+        if (info.lines.size === 3) break;
+      }
+    }
+    const sampleLines = [];
+    let budget = Math.min(1200, remaining);
+    for (const [line, text] of [...info.lines].sort(([a], [b]) => a - b)) {
+      const size = text.length + 12;
+      if (includeContext && size > budget) break;
+      sampleLines.push({line, text});
+      budget -= size;
+      remaining -= size;
+    }
+    candidates.push({path: file, matchedTerms: [...info.terms], sampleLines});
+  }
 
   return {
     terms,
