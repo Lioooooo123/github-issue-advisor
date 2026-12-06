@@ -53,13 +53,17 @@ pnpm install
 pnpm build
 ```
 
-### 2. 启动本地 Bridge
+### 2. 注册本地 Bridge（仅需一次）
 
 ```bash
-pnpm dev:bridge
+pnpm setup:bridge
 ```
 
-首次启动会自动：
+macOS 和 Linux 上的 Chrome / Chromium 会在扩展连接时启动 Bridge。自动启动的 Bridge 空闲 30 分钟后退出，分析、克隆或流式连接期间会保持运行。移动项目目录后，请在新目录重新运行注册命令。
+
+开发调试时可运行 `pnpm dev:bridge`，让 Bridge 持续运行并监听代码改动。
+
+首次设置会自动：
 - 生成 32 字节随机配对 Token 并保存到 `~/.issue-advisor/token`（权限 `0600`，可用 `cat ~/.issue-advisor/token` 查看）；
 - 生成配置文件 `~/.issue-advisor/config.json` 并自动探测本机支持的 CLI、ACP Agent 与常见代码目录（`~/dev`、`~/repos`、`~/workspace`、`~/Projects`、`~/code`、`~/Developer`、`~/Documents/GitHub` 等，配置中支持 `~` 路径展开）。
 
@@ -68,9 +72,9 @@ pnpm dev:bridge
 1. 打开 `chrome://extensions/`，开启右上角 **开发者模式**。
 2. 点击 **加载已解压的扩展程序**，选择 `apps/extension/.output/chrome-mv3`。
 3. 打开任意 GitHub Issue 页面（`https://github.com/<owner>/<repo>/issues/<number>`），点击页面内的 **「生成处理建议」** 按钮（或点击工具栏插件图标）。
-4. macOS 和 Linux 上的 Chrome / Chromium 会自动连接到本机 Bridge。首次使用更新后版本时，重新启动 Bridge 并重新加载扩展，使浏览器获得原生通信权限。
+4. macOS 和 Linux 上的 Chrome / Chromium 会自动连接到本机 Bridge。首次使用更新后版本时，完成上述注册并重新加载扩展，使浏览器获得原生通信权限。
 
-其他浏览器或自动连接不可用时，点击面板右上角设置图标，粘贴 `~/.issue-advisor/token` 中的配对 Token，点击 **「测试并保存」** 即可开始使用。
+其他浏览器或自动连接不可用时，运行 `pnpm dev:bridge`，点击面板右上角设置图标，粘贴 `~/.issue-advisor/token` 中的配对 Token，点击 **「测试并保存」** 即可开始使用。
 
 ## 配置文件 (`~/.issue-advisor/config.json`)
 

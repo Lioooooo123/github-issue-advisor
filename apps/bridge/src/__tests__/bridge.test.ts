@@ -130,6 +130,40 @@ describe("Bridge unit tests", () => {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   });
 
+  it("waits for a disconnected analysis to finish before firing idle shutdown once", async () => {
+    const config = await loadOrCreateConfig();
+    let finishResolve!: () => void;
+    const pending = new Promise<void>(resolve => { finishResolve = resolve; });
+    const resolver = vi.spyOn(RepoResolver.prototype, "resolve").mockImplementation(async () => {
+      await pending;
+      return { status: "not_found", candidates: [] };
+    });
+    const onIdle = vi.fn();
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const bridge = await startBridgeServer({ config, port: 0, token: "test", idleExitMs: 100, onIdle });
+    try {
+      const response = await fetch(`http://127.0.0.1:${bridge.port}/api/analyze`, {
+        method: "POST", headers: { authorization: "Bearer test" },
+        body: JSON.stringify({ issueSnapshot: makeIssue(1) }),
+      });
+      expect(response.status).toBe(200);
+      await response.body!.cancel();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(onIdle).not.toHaveBeenCalled();
+      finishResolve();
+      await pending;
+      await vi.advanceTimersByTimeAsync(99);
+      expect(onIdle).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(onIdle).toHaveBeenCalledOnce();
+    } finally {
+      finishResolve();
+      await bridge.close();
+      vi.useRealTimers();
+      resolver.mockRestore();
+    }
+  });
+
   it("leaves malformed config untouched and preserves external edits during HTTP updates", async () => {
     await loadOrCreateConfig();
     const file = getConfigPath();

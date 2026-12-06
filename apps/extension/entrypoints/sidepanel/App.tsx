@@ -1210,20 +1210,20 @@ export const App: React.FC = () => {
                   <IconAlert size={14} /> 本地 Bridge 未启动
                 </div>
                 <p className="state-desc">
-                  本扩展通过本地 Bridge 连接本机 ACP Agent 或 CLI，结合仓库代码分析 Issue。请先在项目目录启动 Bridge：
+                  在项目目录运行一次下方命令，再点击「重新连接」。此后扩展会按需启动 Bridge。开发调试时也可手动运行 <code>pnpm dev:bridge</code>。
                 </p>
-                <div className="code-box">pnpm dev:bridge</div>
+                <div className="code-box">pnpm setup:bridge</div>
                 <div className="state-actions">
                   <button
                     className="btn btn-primary"
                     type="button"
                     onClick={async () => {
-                      if (!await copyText("pnpm dev:bridge")) return;
+                      if (!await copyText("pnpm setup:bridge")) return;
                       setCopiedCmdFlag(true);
                       window.setTimeout(() => setCopiedCmdFlag(false), 1500);
                     }}
                   >
-                    <IconCopy size={12} /> {copiedCmdFlag ? "已复制命令" : "复制启动命令"}
+                    <IconCopy size={12} /> {copiedCmdFlag ? "已复制命令" : "复制设置命令"}
                   </button>
                   <button
                     className="btn"

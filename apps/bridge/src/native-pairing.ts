@@ -1,5 +1,6 @@
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
+import { fileURLToPath } from "node:url";
 import os from "node:os";
 import path from "node:path";
 import { FIXED_EXTENSION_ID, NATIVE_PAIRING_HOST } from "@issue-advisor/shared";
@@ -22,20 +23,52 @@ async function replaceFile(target: string, contents: string, mode: number) {
   await rename(temp, target);
 }
 
-export async function registerNativePairing(home: string, port: number, token: string, directories = browserHostDirectories()) {
-  if (!directories.length) return async () => {};
+export function resolveBuiltBridgeEntry(): string {
+  return fileURLToPath(new URL("../dist/index.js", import.meta.url));
+}
+
+interface HostOptions {
+  autoStartEntry?: string;
+  pathEnv?: string;
+}
+
+function shellQuote(arg: string) {
+  return "'" + arg.replaceAll("'", "'\\''") + "'";
+}
+
+export async function installNativePairingHost({
+  home, port, directories = browserHostDirectories(), autoStartEntry, pathEnv = process.env.PATH,
+}: HostOptions & { home: string; port: number; directories?: string[] }) {
   const origin = `chrome-extension://${FIXED_EXTENSION_ID}/`;
   const dir = path.resolve(home, "native");
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const script = path.join(dir, "pair.cjs");
-  const launcher = path.join(dir, "launch");
+  const launcherPath = path.join(dir, "launch");
   await replaceFile(script, await readFile(new URL("../native/pair.cjs", import.meta.url), "utf8"), 0o600);
   const socketPath = path.join(dir, `pair-${port}.sock`);
-  const args = [process.execPath, script, origin, socketPath];
-  const quotedArgs = args.map(arg => "'" + arg.replaceAll("'", "'\\''") + "'").join(" ");
-  await replaceFile(launcher, `#!/bin/sh\nexec ${quotedArgs} "$@"\n`, 0o700);
+  const lockPath = path.join(dir, `pair-${port}.lock`);
+  const args = [process.execPath, script, origin, socketPath, autoStartEntry ?? "", lockPath];
+  const launcher = ["#!/bin/sh", ...(pathEnv ? [`export PATH=${shellQuote(pathEnv)}`] : []),
+    `export ISSUE_ADVISOR_HOME=${shellQuote(path.resolve(home))}`,
+    ...(process.env.ISSUE_ADVISOR_PORT ? [`export ISSUE_ADVISOR_PORT=${shellQuote(String(port))}`] : []),
+    `exec ${args.map(shellQuote).join(" ")} "$@"`, ""].join("\n");
+  await replaceFile(launcherPath, launcher, 0o700);
   const manifest = JSON.stringify({ name: NATIVE_PAIRING_HOST, description: "Issue Advisor local pairing",
-    path: launcher, type: "stdio", allowed_origins: [origin] });
+    path: launcherPath, type: "stdio", allowed_origins: [origin] });
+  const manifestPaths = await Promise.all(directories.map(async directory => {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const file = path.join(directory, NATIVE_PAIRING_HOST + ".json");
+    await replaceFile(file, manifest, 0o600);
+    return file;
+  }));
+  return { socketPath, launcherPath, manifestPaths };
+}
+
+export async function registerNativePairing(
+  home: string, port: number, token: string, directories = browserHostDirectories(), options?: HostOptions,
+) {
+  if (!directories.length) return async () => {};
+  const { socketPath } = await installNativePairingHost({ home, port, directories, ...options });
   const body = Buffer.from(JSON.stringify({ port, token }));
   const header = Buffer.alloc(4);
   if (os.endianness() === "LE") header.writeUInt32LE(body.length); else header.writeUInt32BE(body.length);
@@ -50,15 +83,5 @@ export async function registerNativePairing(home: string, port: number, token: s
     server.once("error", reject);
     server.listen(socketPath, resolve);
   });
-  const stop = () => new Promise<void>(resolve => server.close(() => resolve()));
-  try {
-    await Promise.all(directories.map(async directory => {
-      await mkdir(directory, { recursive: true, mode: 0o700 });
-      await replaceFile(path.join(directory, NATIVE_PAIRING_HOST + ".json"), manifest, 0o600);
-    }));
-  } catch (error) {
-    await stop();
-    throw error;
-  }
-  return stop;
+  return () => new Promise<void>(resolve => server.close(() => resolve()));
 }

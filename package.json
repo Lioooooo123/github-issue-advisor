@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "setup:bridge": "pnpm build:shared && pnpm build:bridge && pnpm --filter @issue-advisor/bridge run setup",
     "dev:bridge": "pnpm --filter @issue-advisor/bridge dev",
     "dev:ext": "pnpm --filter @issue-advisor/extension dev",
     "build:shared": "pnpm --filter @issue-advisor/shared build",

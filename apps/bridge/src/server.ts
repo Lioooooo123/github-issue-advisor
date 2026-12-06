@@ -110,6 +110,8 @@ export interface BridgeServerOptions {
   config?: BridgeConfigFile;
   transportFactory?: AcpTransportFactory;
   cancelGraceMs?: number;
+  idleExitMs?: number;
+  onIdle?: () => void;
   cloneFn?: typeof cloneRepoToCache;
 }
 
@@ -201,6 +203,7 @@ export async function startBridgeServer(
   let configWrites = Promise.resolve();
   const runsById = new Map<string, RunRecord>();
   const latestRunByIssue = new Map<string, RunRecord>();
+  let lastActivityAt = Date.now();
   const activeClones = new Map<string, AbortController>();
   const probeCache = new Map<string, { data: AgentProbeResponse; cachedAt: number }>();
   const PROBE_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -221,6 +224,7 @@ export async function startBridgeServer(
   };
 
   const broadcast = (run: RunRecord, event: AnalyzeSseEvent) => {
+    lastActivityAt = Date.now();
     if (event.type === "repo_resolved") run.lastRepoEvent = event;
     else if (event.type === "presearch") run.lastPresearchEvent = event;
     else if (event.type === "status" || event.type === "tool_activity") {
@@ -272,6 +276,7 @@ export async function startBridgeServer(
   const server = http.createServer(async (req, res) => {
     const requestId = crypto.randomBytes(6).toString("hex");
     const receivedAt = Date.now();
+    lastActivityAt = receivedAt;
     let pathname = "(invalid)";
     let requestRunId: string | undefined;
     const method = req.method ?? "GET";
@@ -558,6 +563,7 @@ export async function startBridgeServer(
             repo: parsed.data.repo,
             signal: ac.signal,
             onProgress: (line) => {
+              lastActivityAt = Date.now();
               if (!res.writableEnded) {
                 res.write(`event: progress\ndata: ${JSON.stringify({ line })}\n\n`);
               }
@@ -575,6 +581,7 @@ export async function startBridgeServer(
             res.end();
           }
         } finally {
+          lastActivityAt = Date.now();
           if (activeClones.get(slug) === ac) {
             activeClones.delete(slug);
           }
@@ -1014,12 +1021,26 @@ export async function startBridgeServer(
     });
   });
 
+  const { idleExitMs, onIdle } = options;
+  let idleTimer: NodeJS.Timeout | undefined;
+  if (idleExitMs !== undefined && Number.isFinite(idleExitMs) && idleExitMs > 0 && onIdle) {
+    idleTimer = setInterval(() => {
+      if (Date.now() - lastActivityAt < idleExitMs || activeClones.size > 0) return;
+      for (const run of runsById.values()) {
+        if (run.status === "running" || run.subscribers.size > 0) return;
+      }
+      clearInterval(idleTimer);
+      onIdle();
+    }, Math.min(idleExitMs, 30_000)).unref();
+  }
+
   return {
     server,
     port: activePort,
     token,
     config,
     close: async () => {
+      clearInterval(idleTimer);
       acpPool.disposeAll();
       for (const ac of activeClones.values()) ac.abort();
       for (const run of runsById.values()) {

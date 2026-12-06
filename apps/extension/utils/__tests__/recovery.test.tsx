@@ -130,6 +130,9 @@ it.each(["reconnect", "history", "disconnect", "trace"])("recovers the panel on 
   try {
     await act(async () => root.render(<App />));
     if (scenario === "reconnect") {
+      expect(host.querySelector(".code-box")?.textContent).toBe("pnpm setup:bridge");
+      await click("复制设置命令");
+      expect(writeText).toHaveBeenCalledWith("pnpm setup:bridge");
       const navigate = storage.addListener.mock.lastCall![0];
       await act(async () =>
         navigate({
