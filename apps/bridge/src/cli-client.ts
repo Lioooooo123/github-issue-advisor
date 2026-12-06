@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdir } from "node:fs/promises";
 import { buildRepairPrompt, isCliModelId, parseAnalysisResult, type AgentProbeResponse } from "@issue-advisor/shared";
+import { sanitizeLogText } from "./logger.js";
 import { AnalysisError, type RunPromptParams, type RunPromptOutput } from "./analysis-runner.js";
 import { getEmptyCwdDir, type AgentRuntimeSpec } from "./config.js";
 
@@ -74,7 +75,15 @@ async function runCliTurn(params: RunPromptParams): Promise<ReturnType<typeof pa
   params.callbacks?.onPhaseChange?.("CLI 正在分析 Bridge 提供的上下文…");
 
   const deadline = Date.now() + params.timeoutMs;
-  const invoke = (prompt: string) => new Promise<string>((resolve, reject) => {
+  const invoke = (prompt: string, repair: boolean) => new Promise<string>((resolve, reject) => {
+    const startedAt = Date.now();
+    const report = (exitCode: number | null, stderrTail?: string, errorCode?: string) => {
+      params.callbacks?.onDiagnostic?.("cli.turn", {
+        level: exitCode === 0 && !errorCode ? "info" : "warn", stage: "analyzing",
+        durationMs: Date.now() - startedAt, errorCode,
+        meta: { exitCode, repair, ...(stderrTail ? { stderrTail } : {}) },
+      });
+    };
     // npm-distributed CLIs may wrap a native process. Stop the entire POSIX process group.
     const grouped = process.platform !== "win32";
     if (signal?.aborted) {
@@ -119,17 +128,24 @@ async function runCliTurn(params: RunPromptParams): Promise<ReturnType<typeof pa
     };
     child.once("error", (error: NodeJS.ErrnoException) => {
       if (!finish()) return;
+      report(null, undefined, failure?.code ?? error.code);
       reject(failure ?? (error.code === "ENOENT"
         ? new AnalysisError("agent_not_found", `未找到 ${spec.command}，请在设置中安装并重新检测。`)
         : new AnalysisError("internal_error", `无法启动 ${spec.label}。`)));
     });
     child.once("close", code => {
       if (!finish()) return;
+      const stderr = Buffer.concat(diagnostics).toString("utf8").replaceAll(prompt, "");
+      // Never include stdout (model output) or the echoed stdin in a diagnostic.
+      const stderrTail = code !== 0 || failure
+        ? sanitizeLogText(stderr, [prompt, ...(params.diagnosticRedactions ?? [params.promptText])]).trim().slice(-400)
+        : undefined;
+      report(code, stderrTail, failure?.code);
       if (failure) return reject(failure);
       const output = Buffer.concat(out).toString("utf8");
       if (code === 0) return resolve(output);
       // Codex echoes the input prompt to stderr. Issue text must not classify provider failures.
-      const diagnostic = (Buffer.concat(diagnostics).toString("utf8") + output).replaceAll(prompt, "");
+      const diagnostic = stderr + output.replaceAll(prompt, "");
       if (/quota|usage limit|rate.limit|insufficient.credit|billing|429/i.test(diagnostic)) {
         return reject(new AnalysisError("agent_auth_required", `${spec.label} 额度或速率受限。`, "请检查账户额度，或在设置中切换 Agent。"));
       }
@@ -146,14 +162,14 @@ async function runCliTurn(params: RunPromptParams): Promise<ReturnType<typeof pa
     child.stdin?.end(prompt);
   });
 
-  const stdout = await invoke(params.promptText);
+  const stdout = await invoke(params.promptText, false);
   const parsed = parseAnalysisResult(stdout);
   if (parsed.ok || deadline - Date.now() < 1500) return parsed;
   if (signal?.aborted) throw new AnalysisError("analysis_cancelled", "分析已取消");
 
   params.callbacks?.onRepairing?.(parsed.error);
   const prompt = buildRepairPrompt(parsed.error.slice(0, 2000)) + "\n待修复的输出：\n" + stdout.slice(-6000);
-  return parseAnalysisResult(await invoke(prompt));
+  return parseAnalysisResult(await invoke(prompt, true));
 }
 
 export async function runCliAnalysis(params: RunPromptParams): Promise<RunPromptOutput> {

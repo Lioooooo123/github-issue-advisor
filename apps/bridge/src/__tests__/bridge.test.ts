@@ -6,7 +6,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agent, methods, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
-import { FIXED_EXTENSION_ID, type IssueSnapshot } from "@issue-advisor/shared";
+import { FIXED_EXTENSION_ID, type BridgeLogEntry, type IssueSnapshot } from "@issue-advisor/shared";
 import { AcpClientPool, decideReadOnlyPermission } from "../acp-client.js";
 import {
   getConfigPath, getSnapshotsDir, getBuiltinAgentSpecs,
@@ -871,6 +871,28 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
     expect(sessionCounter).toBe(1);
     expect(permissionDecisions).toEqual(["deny"]);
 
+    const logsUrl = baseUrl + "/api/logs/recent";
+    expect((await fetch(logsUrl)).status).toBe(401);
+    expect((await fetch(logsUrl, { headers: { ...validHeaders, Origin: "null" } })).status).toBe(403);
+    const recent = async (id: string, limit = 50): Promise<BridgeLogEntry[]> => {
+      const response = await fetch(logsUrl + "?runId=" + id + "&limit=" + limit, { headers: validHeaders });
+      expect(response.status).toBe(200);
+      const { entries, logPath } = await response.json();
+      expect(logPath).toBe(path.join(process.env.ISSUE_ADVISOR_HOME!, "logs/bridge.jsonl"));
+      expect(entries.every((entry: BridgeLogEntry) => entry.runId === id)).toBe(true);
+      return entries;
+    };
+    const trace = await recent(res1a.runId);
+    expect(trace.map(entry => entry.event)).toEqual(expect.arrayContaining([
+      "run.start", "run.attach", "acp.repair", "acp.session", "run.complete",
+    ]));
+    expect(trace.filter(entry => entry.event === "run.stage").map(entry => entry.stage)).toEqual([
+      "resolving_repo", "preparing_snapshot", "presearching", "analyzing", "verifying",
+    ]);
+    expect(trace.filter(entry => entry.event === "run.stage").every(entry => entry.durationMs! >= 0)).toBe(true);
+    expect(await recent(res1a.runId, 0)).toHaveLength(1);
+    expect(JSON.stringify(trace)).not.toContain(issueSnapshot.body);
+
     // Verify /api/runs/latest carries issueSnapshot for cold-panel recovery (B1)
     const latestResp = await fetch(
       `${baseUrl}/api/runs/latest?issueKey=${encodeURIComponent(issueSnapshot.key)}`,
@@ -921,6 +943,9 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
     expect(dirtyEvents).toContainEqual({
       event: "error", data: expect.objectContaining({ code: "snapshot_dirty" }),
     });
+    const { runId: failedRunId } = dirtyEvents.find(e => e.event === "error")!.data as { runId: string };
+    expect(failedRunId).toBeTruthy();
+    expect(await recent(failedRunId)).toContainEqual(expect.objectContaining({ event: "run.error", errorCode: "snapshot_dirty" }));
     expect(promptCounter).toBe(previousCount + 1);
     await expect(fs.stat(lastCwd)).rejects.toThrow();
 
@@ -1269,6 +1294,7 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
     const repoDir = path.join(workspaceDir, "sample-app");
     await createSampleGitRepo(repoDir);
 
+    const issue = { ...makeIssue(606), body: 'private body with "quotes"\nand a second line' };
     const quotaAgent = agent({ name: "quota-agent" })
       .onRequest(methods.agent.initialize, () => ({
         protocolVersion: PROTOCOL_VERSION,
@@ -1289,7 +1315,7 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
       }))
       .onRequest(methods.agent.session.prompt, () => {
         throw new Error(
-          "Internal error: Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.",
+          `Free usage limit reached. ${JSON.stringify({ body: issue.body })} Bearer sensitive-provider-token`,
         );
       });
 
@@ -1316,7 +1342,7 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
         Authorization: `Bearer ${token}`,
         Origin: `chrome-extension://${FIXED_EXTENSION_ID}`,
       },
-      body: JSON.stringify({ issueSnapshot: makeIssue(88) }),
+      body: JSON.stringify({ issueSnapshot: issue }),
     });
     const events = await parseSseEvents(resp);
     const errEv = events.find((e) => e.event === "error")?.data as {
@@ -1324,6 +1350,11 @@ describe("Bridge end-to-end with Mock ACP Server", () => {
       message: string;
       hint?: string;
     };
+    const logs = await (await fetch(`http://127.0.0.1:${handle.port}/api/logs/recent`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })).text();
+    expect(errEv.message).not.toMatch(/private body|second line|sensitive-provider-token/);
+    expect(logs).not.toMatch(/private body|second line|sensitive-provider-token/);
     expect(errEv?.code).toBe("agent_auth_required");
     expect(errEv?.hint).toContain("切换");
   });

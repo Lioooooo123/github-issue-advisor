@@ -103,10 +103,33 @@ it("repairs invalid JSON once with prior output and preserves the original envir
   const script = "const input=require('fs').readFileSync(0,'utf8');console.log(input.includes('broken-output') && process.env.REPAIR_TEST && process.env.PATH ? JSON.stringify({summary:'fixed',steps:[{id:'s',text:'ok'}]}) : 'broken-output')";
   const check = vi.fn(async () => null);
   const repairing = vi.fn();
+  const diagnostic = vi.fn();
   const output = await runCliAnalysis({spec: {...preset, command: process.execPath, args: ["-e", script], env: {REPAIR_TEST: "1"}},
     issueKey: "a/b#1", snapshotPath: "", promptText: "first", timeoutMs: 5000,
-    checkSnapshotAfterPrompt: check, callbacks: {onRepairing: repairing}});
+    checkSnapshotAfterPrompt: check, callbacks: {onRepairing: repairing, onDiagnostic: diagnostic}});
   expect(output.result.summary).toBe("fixed");
   expect(check).toHaveBeenCalledOnce();
   expect(repairing).toHaveBeenCalledOnce();
+  expect(diagnostic.mock.calls.map(([event, data]) => [event, data.meta])).toEqual([
+    ["cli.turn", { exitCode: 0, repair: false }], ["cli.turn", { exitCode: 0, repair: true }],
+  ]);
+});
+
+it("keeps stderr failure context without printing prompt echoes or model output", async () => {
+  const diagnostic = vi.fn();
+  const script = [
+    "const input = require('fs').readFileSync(0, 'utf8');",
+    "console.error(JSON.stringify({input}));",
+    "console.error('Bearer secret-value: provider failure');",
+    "console.log('private model output'); process.exit(1);",
+  ].join("\n");
+  await expect(runCliAnalysis({
+    spec: { ...preset, command: process.execPath, args: ["-e", script] },
+    issueKey: "a/b#1", snapshotPath: "", promptText: 'private "quoted"\nissue text', timeoutMs: 5000,
+    checkSnapshotAfterPrompt: async () => null, callbacks: { onDiagnostic: diagnostic },
+  })).rejects.toMatchObject({ code: "internal_error" });
+  expect(diagnostic).toHaveBeenCalledWith("cli.turn", expect.objectContaining({
+    durationMs: expect.any(Number), meta: { exitCode: 1, repair: false, stderrTail: expect.stringContaining("provider failure") },
+  }));
+  expect(JSON.stringify(diagnostic.mock.calls)).not.toMatch(/private|quoted|issue text|secret-value/);
 });

@@ -93,7 +93,7 @@ it("retains 40 recent sessions, skips malformed data, and frees space on quota e
   expect(data.unrelated).toBe(true);
 });
 
-it.each(["reconnect", "history"])("recovers the panel on %s", async (scenario) => {
+it.each(["reconnect", "history", "disconnect", "trace"])("recovers the panel on %s", async (scenario) => {
   const storage = browser(
     scenario === "history"
       ? { [key]: { issueSnapshot: issue, versions: [version(1), version(2)] } }
@@ -109,7 +109,12 @@ it.each(["reconnect", "history"])("recovers the panel on %s", async (scenario) =
     .mockResolvedValue({ status: "not_found", candidates: [] });
   const latest = vi.spyOn(api, "fetchLatestRun").mockResolvedValue({ found: false });
   vi.spyOn(api, "fetchIssueFromBridge").mockResolvedValue(issue);
-  vi.spyOn(api, "analyzeIssueStream").mockResolvedValue();
+  vi.spyOn(api, "pingBridge").mockResolvedValue(scenario !== "disconnect");
+  vi.spyOn(api, "analyzeIssueStream").mockImplementation(async (_, __, ___, handle) => {
+    handle({ type: "run_started", runId: "trace-7", issueKey: issue.key, agentId: "test", agentLabel: "Test" });
+    if (scenario === "disconnect") throw new TypeError("network error");
+    if (scenario === "trace") handle({ type: "error", code: "internal_error", message: "failed", runId: "trace-7" });
+  });
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const writeText = vi.fn().mockResolvedValue(undefined);
   vi.spyOn(navigator, "clipboard", "get").mockReturnValue({ writeText } as unknown as Clipboard);
@@ -143,6 +148,18 @@ it.each(["reconnect", "history"])("recovers the panel on %s", async (scenario) =
       expect(latest).toHaveBeenCalledTimes(2);
       expect(host.textContent).toContain("中断");
       expect(host.textContent).not.toContain("取消分析");
+    } else if (scenario === "disconnect" || scenario === "trace") {
+      await click("仅 Issue 模式");
+      if (scenario === "disconnect") {
+        expect(host.textContent).toContain("本地 Bridge 未启动");
+        expect(host.textContent).toContain("重新连接");
+        expect(host.textContent).not.toMatch(/network error|取消分析/);
+      } else {
+        expect(host.textContent).toContain("Trace ID");
+        expect(host.textContent).toContain("trace-7");
+        await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="复制 Trace ID"]')!.click());
+        expect(writeText).toHaveBeenCalledWith("trace-7");
+      }
     } else {
       await click("v2");
       await click("v1");
@@ -164,9 +181,12 @@ it.each(["reconnect", "history"])("recovers the panel on %s", async (scenario) =
   }
 });
 
-it.each(["running", "completed"] as const)(
-  "recovers a %s run after EOF without starting another analysis",
-  async (status) => {
+it.each([
+  { status: "running", interrupted: false }, { status: "completed", interrupted: false },
+  { status: "running", interrupted: true }, { status: "completed", interrupted: true },
+] as const)(
+  "recovers a $status run without restarting analysis (transport error: $interrupted)",
+  async ({ status, interrupted }) => {
     const { watchRunStream } = await import("../run-stream.js");
     const result = {
       ...version(1),
@@ -197,6 +217,7 @@ it.each(["running", "completed"] as const)(
           agentLabel: "Agent",
           startedAt: 100,
         });
+        if (interrupted) throw new TypeError("network error");
       },
     });
     expect(latest).toHaveBeenCalledOnce();
@@ -220,4 +241,22 @@ it("decodes CRLF events across chunks and releases the response reader", async (
   await api.attachRunStream(cfg.bridgeUrl, cfg.token, issue.key, events);
   expect(events.mock.calls).toEqual([[{ type: "status" }], [{ type: "error" }]]);
   expect(response.body?.locked).toBe(false);
+});
+
+
+it("distinguishes a dead Bridge from a rejected start request", async () => {
+  const { watchRunStream, BridgeStreamError } = await import("../run-stream.js");
+  const latest = vi.spyOn(api, "fetchLatestRun").mockRejectedValue(new TypeError("Failed to fetch"));
+  vi.spyOn(api, "pingBridge").mockResolvedValue(false);
+  const watch = (error: Error) => watchRunStream({
+    ...cfg, issueKey: issue.key, runId: "trace-7", signal: new AbortController().signal,
+    onEvent: vi.fn(), start: async () => { throw error; },
+  });
+  const unauthorized = new api.BridgeHttpError(401, "unauthorized", "token expired");
+  await expect(watch(unauthorized)).rejects.toBe(unauthorized);
+  expect(latest).not.toHaveBeenCalled();
+  const failure = await watch(new TypeError("network error")).catch(e => e);
+  expect(failure).toBeInstanceOf(BridgeStreamError);
+  expect(failure).toMatchObject({ code: "bridge_unreachable", runId: "trace-7" });
+  expect(latest).toHaveBeenCalledOnce();
 });

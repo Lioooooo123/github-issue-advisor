@@ -860,7 +860,15 @@ export class AcpClientPool {
       .realpath(snapshotOriginalRoot)
       .catch(() => snapshotOriginalRoot);
 
-    const proc = await this.getOrStartProcess(spec);
+    const onTimeout = (error: unknown) => {
+      if (error instanceof AnalysisError && error.code === "analysis_timeout") {
+        callbacks?.onDiagnostic?.("acp.timeout", { level: "warn", errorCode: error.code });
+      }
+    };
+    const proc = await this.getOrStartProcess(spec).catch(error => {
+      onTimeout(error);
+      throw error;
+    });
 
     // H2: reserve inFlightIssues synchronously before any await
     if (proc.inFlightIssues.has(issueKey)) {
@@ -927,6 +935,7 @@ export class AcpClientPool {
 
       sessionEntry!.busy = true;
       const sessionId = sessionEntry!.sessionId;
+      callbacks?.onDiagnostic?.("acp.session", { meta: { reused: canReuse, readOnlyMode: sessionEntry!.readOnlyModeApplied } });
       callbacks?.onSessionReady?.(sessionEntry!.readOnlyModeApplied);
 
       let timedOut = false;
@@ -966,6 +975,7 @@ export class AcpClientPool {
         onPhaseChange: callbacks?.onPhaseChange,
         onToolActivity: callbacks?.onToolActivity,
         onBoundaryViolation: () => {
+          callbacks?.onDiagnostic?.("acp.boundary_violation", { level: "warn", errorCode: "readonly_unverified" });
           boundaryAborted = true;
           sessionEntry!.invalidated = true;
           cancelSession(
@@ -1038,7 +1048,7 @@ export class AcpClientPool {
             proc.issueSessions.delete(issueKey);
             throw new AnalysisError(
               "agent_auth_required",
-              `Agent (${spec.label}) 鉴权失败：${msg}`,
+              `Agent (${spec.label}) 鉴权失败。`,
               `请在终端完成 ${spec.command} 登录后重试，或在设置中切换其他可用 Agent。`,
             );
           }
@@ -1046,12 +1056,13 @@ export class AcpClientPool {
             proc.issueSessions.delete(issueKey);
             throw new AnalysisError(
               "agent_auth_required",
-              `Agent (${spec.label}) 触发额度或限流限制：${msg}`,
+              `Agent (${spec.label}) 触发额度或限流限制。`,
               `可在设置中切换其他已安装的 ACP Agent，或在终端切换 ${spec.command} 的模型/登录账号后重试。`,
             );
           }
           proc.issueSessions.delete(issueKey);
-          throw new AnalysisError("internal_error", `ACP 执行失败：${msg}`);
+          // Provider payloads can contain the entire serialized prompt. Keep them local to classification.
+          throw new AnalysisError("internal_error", `ACP Agent (${spec.label}) 执行失败，请重试。`);
         } finally {
           resolveHardDeadline = null;
           try {
@@ -1127,6 +1138,7 @@ export class AcpClientPool {
         if (snapshotWarning) throw new AnalysisError("snapshot_dirty", snapshotWarning);
 
         // Single repair turn inside the same ACP session
+        callbacks?.onDiagnostic?.("acp.repair", { stage: "analyzing" });
         callbacks?.onRepairing?.(parsedFirst.error);
         const repairedOutput = await executePrompt(buildRepairPrompt(parsedFirst.error));
         const warningsAfterRepair = buildSecurityWarnings();
@@ -1161,6 +1173,9 @@ export class AcpClientPool {
         proc.activeCollectors.delete(sessionId);
         if (sessionEntry) sessionEntry.busy = false;
       }
+    } catch (error) {
+      onTimeout(error);
+      throw error;
     } finally {
       proc.inFlightIssues.delete(issueKey);
       if (!proc.closed) this.touchProcess(proc);

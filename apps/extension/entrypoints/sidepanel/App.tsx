@@ -26,7 +26,7 @@ import {
   fetchLatestRun,
   resolveRepo,
 } from "../../utils/bridge-api.js";
-import { watchRunStream } from "../../utils/run-stream.js";
+import { BridgeStreamError, watchRunStream } from "../../utils/run-stream.js";
 import { connectBridge } from "../../utils/auto-connect.js";
 import { extractIssueFromTabDom } from "../../utils/dom-extractor.js";
 import { InlineMarkdown } from "../../utils/inline-markdown.js";
@@ -65,6 +65,7 @@ import {
 type BridgeConnectionState = "checking" | "connected" | "unreachable" | "unpaired" | "health_error";
 
 interface UiErrorState {
+  runId?: string;
   code: AnalyzeErrorCode | "repo_needs_clone";
   message: string;
   hint?: string;
@@ -378,7 +379,7 @@ export const App: React.FC = () => {
           })().catch(error => {
             if (runTokenRef.current !== params.token || currentIssueKeyRef.current !== params.issueKey) return;
             setProgress(null);
-            setUiError({code: "internal_error", message: String(error)});
+            setUiError({ code: "internal_error", message: String(error), runId: event.runId });
           });
         } else if (event.type === "error") {
           if (!isStillCurrent) return;
@@ -388,6 +389,7 @@ export const App: React.FC = () => {
               code: "repo_needs_clone",
               message: event.message,
               hint: event.hint,
+              runId: event.runId ?? progressRef.current?.runId ?? undefined,
             });
             resolveRepo(params.cfg.bridgeUrl, params.cfg.token, {
               owner: params.owner,
@@ -402,6 +404,7 @@ export const App: React.FC = () => {
               code: event.code,
               message: event.message,
               hint: event.hint,
+              runId: event.runId ?? progressRef.current?.runId ?? undefined,
             });
           }
         }
@@ -409,6 +412,24 @@ export const App: React.FC = () => {
     },
     [],
   );
+
+  const handleStreamFailure = useCallback((error: unknown) => {
+    setProgress(null);
+    if (error instanceof BridgeStreamError && error.code === "bridge_unreachable") {
+      setConnState("unreachable");
+      setHealth(null);
+      setUiError(null);
+    } else if (error instanceof BridgeHttpError && error.status === 401) {
+      setConnState("unpaired");
+      setUiError({ code: "unauthorized", message: "Bridge 配对 Token 失效，请重新配置。" });
+    } else {
+      setUiError({
+        code: error instanceof BridgeStreamError ? error.code : "internal_error",
+        message: error instanceof Error ? error.message : String(error),
+        runId: error instanceof BridgeStreamError ? error.runId : progressRef.current?.runId ?? undefined,
+      });
+    }
+  }, []);
 
   const attachToRunningStream = useCallback(
     async (params: {
@@ -452,11 +473,10 @@ export const App: React.FC = () => {
         });
       } catch (error) {
         if (runTokenRef.current !== myToken || abortController.signal.aborted) return;
-        setProgress(null);
-        setUiError({code: "internal_error", message: error instanceof Error ? error.message : String(error)});
+        handleStreamFailure(error);
       }
     },
-    [createStreamEventHandler],
+    [createStreamEventHandler, handleStreamFailure],
   );
 
   const loadOrRecoverIssue = useCallback(
@@ -609,22 +629,10 @@ export const App: React.FC = () => {
         });
       } catch (err) {
         if (streamAbort.signal.aborted || runTokenRef.current !== myToken) return;
-        setProgress(null);
-        if (err instanceof BridgeHttpError && err.status === 401) {
-          setConnState("unpaired");
-          setUiError({
-            code: "unauthorized",
-            message: "Bridge 配对 Token 失效，请重新配置。",
-          });
-        } else {
-          setUiError({
-            code: "internal_error",
-            message: err instanceof Error ? err.message : String(err),
-          });
-        }
+        handleStreamFailure(err);
       }
     },
-    [createStreamEventHandler, fetchIssueSnapshot],
+    [createStreamEventHandler, fetchIssueSnapshot, handleStreamFailure],
   );
 
   // Initial mount: load settings, check bridge, read active tab & consume pending action
@@ -1317,6 +1325,16 @@ export const App: React.FC = () => {
                 </div>
                 <p className="state-desc">{uiError.message}</p>
                 {uiError.hint && <p className="state-desc">{uiError.hint}</p>}
+
+                {uiError.runId && (
+                  <div className="trace-row">
+                    <code>Trace ID: {uiError.runId}</code>
+                    <button type="button" className="btn btn-xs" aria-label="复制 Trace ID" title="复制 Trace ID"
+                      onClick={() => void copyText(uiError.runId!)}>
+                      <IconCopy size={12} />
+                    </button>
+                  </div>
+                )}
 
                 {uiError.code === "repo_needs_clone" &&
                   repoInfo?.repoSizeKb &&

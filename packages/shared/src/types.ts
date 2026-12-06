@@ -191,6 +191,23 @@ export const AgentProbeResponseSchema = z.object({
 });
 export type AgentProbeResponse = z.infer<typeof AgentProbeResponseSchema>;
 
+export const BridgeLogEntrySchema = z.object({
+  ts: z.string(),
+  level: z.enum(["info", "warn", "error"]),
+  event: z.string(),
+  runId: z.string().optional(),
+  requestId: z.string().optional(),
+  issueKey: z.string().optional(),
+  agentId: z.string().optional(),
+  stage: z.string().optional(),
+  durationMs: z.number().optional(),
+  statusCode: z.number().optional(),
+  errorCode: z.string().optional(),
+  message: z.string().optional(),
+  meta: z.record(z.union([z.string(), z.number(), z.boolean(), z.null()])).optional(),
+});
+export type BridgeLogEntry = z.infer<typeof BridgeLogEntrySchema>;
+
 export const BridgeHealthSchema = z.object({
   ok: z.boolean(),
   version: z.string(),
@@ -200,6 +217,7 @@ export const BridgeHealthSchema = z.object({
   scanRoots: z.array(z.string()),
   repoOverrides: z.record(z.string()),
   configPath: z.string(),
+  logPath: z.string().optional(),
   ghAvailable: z.boolean(),
 });
 export type BridgeHealth = z.infer<typeof BridgeHealthSchema>;
@@ -295,6 +313,7 @@ export type AnalyzeSseEvent =
     }
   | {
       type: "error";
+      runId?: string;
       code: AnalyzeErrorCode;
       message: string;
       hint?: string;

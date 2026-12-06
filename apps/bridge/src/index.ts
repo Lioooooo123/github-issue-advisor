@@ -1,11 +1,14 @@
 import { randomBytes } from "node:crypto";
 import { registerNativePairing } from "./native-pairing.js";
-import { getAdvisorHomeDir, getConfigPath, getTokenPath } from "./config.js";
+import { getAdvisorHomeDir, getConfigPath, getLogPath, getTokenPath } from "./config.js";
+import { BridgeLogger } from "./logger.js";
 import { startBridgeServer } from "./server.js";
 
 async function main() {
   const nativeToken = randomBytes(32).toString("hex");
-  const handle = await startBridgeServer({ nativeToken });
+  const logger = new BridgeLogger();
+  const handle = await startBridgeServer({ nativeToken, logger });
+  logger.log("bridge.start", { meta: { port: handle.port } });
   const stopPairing = await registerNativePairing(getAdvisorHomeDir(), handle.port, nativeToken).catch((err) => {
     console.warn("Automatic pairing unavailable; manual pairing is available in settings.", err.message);
   });
@@ -16,15 +19,17 @@ async function main() {
   console.log(`  URL:     http://127.0.0.1:${handle.port}`);
   console.log(`  Agent:   ${handle.config.selectedAgentId}`);
   console.log(`  Config:  ${getConfigPath()}`);
+  console.log(`  Logs:    ${getLogPath()}`);
   console.log(`  Token:   stored in ${getTokenPath()} (chmod 600)`);
   console.log(`           run: cat ${getTokenPath()}`);
   console.log("=======================================================");
   console.log("");
 
   let shuttingDown = false;
-  const shutdown = async () => {
+  const shutdown = async (signal: NodeJS.Signals) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    logger.log("bridge.shutdown", { meta: { signal } });
     setTimeout(() => process.exit(1), 3000).unref();
     console.log("\nShutting down Bridge...");
     await stopPairing?.();
@@ -32,8 +37,8 @@ async function main() {
     process.exit(0);
   };
 
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
 }
 
 main().catch((err) => {

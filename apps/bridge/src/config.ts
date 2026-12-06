@@ -47,6 +47,14 @@ export function getAdvisorHomeDir(): string {
   return process.env.ISSUE_ADVISOR_HOME || path.join(os.homedir(), ".issue-advisor");
 }
 
+export function getLogsDir(): string {
+  return path.join(getAdvisorHomeDir(), "logs");
+}
+
+export function getLogPath(): string {
+  return path.join(getLogsDir(), "bridge.jsonl");
+}
+
 export function getConfigPath(): string {
   return path.join(getAdvisorHomeDir(), "config.json");
 }

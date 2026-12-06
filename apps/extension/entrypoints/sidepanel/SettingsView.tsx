@@ -532,6 +532,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   为防止浏览器侧修改本机命令与路径，请在本地编辑配置文件：
                 </div>
                 <div className="code-box">{liveHealth.configPath}</div>
+                {liveHealth.logPath && (
+                  <div className="field">
+                    <span>日志文件</span>
+                    <div className="code-box">{liveHealth.logPath}</div>
+                  </div>
+                )}
                 <button type="button" className="btn btn-xs" disabled={!paired || checkingInstalls || testing}
                   onClick={() => void checkInstalls()}>
                   <IconSync size={11} /> {checkingInstalls ? "正在检测…" : "重新检测配置"}

@@ -18,6 +18,7 @@ import { AcpClientPool, type AcpTransportFactory } from "./acp-client.js";
 import {
   getAllAgentSpecs,
   getConfigPath,
+  getLogPath,
   loadOrCreateConfig,
   readConfigFile,
   loadOrCreateToken,
@@ -25,6 +26,7 @@ import {
   saveConfig,
   type BridgeConfigFile,
 } from "./config.js";
+import { BridgeLogger, sanitizeLogText } from "./logger.js";
 import { AnalysisError } from "./analysis-runner.js";
 import { cliOptionsError, probeCli, runCliAnalysis } from "./cli-client.js";
 import { fetchIssueWithFallback, isGhAuthenticated } from "./issue.js";
@@ -70,6 +72,7 @@ const AgentProbeRequestSchema = z.object({
 });
 
 interface RunRecord {
+  task?: Promise<void>;
   runId: string;
   issueKey: string;
   status: "running" | "completed" | "error";
@@ -100,6 +103,7 @@ interface RunRecord {
 }
 
 export interface BridgeServerOptions {
+  logger?: BridgeLogger;
   port?: number;
   token?: string;
   nativeToken?: string;
@@ -184,6 +188,8 @@ export async function startBridgeServer(
   let config = options.config ?? (await loadOrCreateConfig());
   let activePort = options.port ?? config.port;
   const token = options.token ?? (await loadOrCreateToken()).token;
+  const logger = options.logger ?? new BridgeLogger();
+  logger.redactSecrets(token, options.nativeToken);
   const repoResolver = new RepoResolver();
   const acpPool = new AcpClientPool({
     transportFactory: options.transportFactory,
@@ -264,11 +270,27 @@ export async function startBridgeServer(
   };
 
   const server = http.createServer(async (req, res) => {
+    const requestId = crypto.randomBytes(6).toString("hex");
+    const receivedAt = Date.now();
+    let pathname = "(invalid)";
+    let requestRunId: string | undefined;
+    const method = req.method ?? "GET";
+    res.once("finish", () => {
+      if (pathname === "/api/ping" && res.statusCode === 200) return;
+      logger.log("http.request", {
+        level: res.statusCode >= 500 ? "error" : res.statusCode >= 400 ? "warn" : "info",
+        requestId, runId: requestRunId, statusCode: res.statusCode, durationMs: Date.now() - receivedAt,
+        meta: { method, pathname },
+      });
+    });
+    const logAttach = (run: RunRecord) => {
+      requestRunId = run.runId;
+      logger.log("run.attach", { requestId, runId: run.runId, issueKey: run.issueKey, agentId: run.startedEvent.agentId });
+    };
     let corsOrigin: string | undefined;
     try {
       const url = new URL(req.url ?? "/", `http://127.0.0.1:${activePort}`);
-      const pathname = url.pathname;
-      const method = req.method ?? "GET";
+      pathname = url.pathname;
 
       if (method === "OPTIONS") {
         const check = validateRequestSecurity(
@@ -318,6 +340,15 @@ export async function startBridgeServer(
       corsOrigin = auth.corsOrigin;
       pruneExpiredRuns();
 
+      if (method === "GET" && pathname === "/api/logs/recent") {
+        const entries = logger.getRecent({
+          runId: url.searchParams.get("runId") ?? undefined,
+          limit: Number(url.searchParams.get("limit") ?? 50),
+        });
+        sendJson(res, 200, { logPath: getLogPath(), entries }, auth.corsOrigin);
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/health") {
         if (!options.config) {
           config = await loadOrCreateConfig();
@@ -335,6 +366,7 @@ export async function startBridgeServer(
           scanRoots: config.scanRoots,
           repoOverrides: config.repoOverrides,
           configPath: getConfigPath(),
+          logPath: getLogPath(),
           ghAvailable,
         };
         sendJson(res, 200, payload, auth.corsOrigin);
@@ -591,6 +623,7 @@ export async function startBridgeServer(
           sendJson(res, 404, { code: "not_running", message: "No active run for issueKey" }, auth.corsOrigin);
           return;
         }
+        logAttach(existing);
         attachSseSubscriber(existing, res, auth.corsOrigin);
         return;
       }
@@ -603,6 +636,8 @@ export async function startBridgeServer(
             ? latestRunByIssue.get(body.issueKey.toLowerCase())
             : undefined;
         if (run && run.status === "running") {
+          requestRunId = run.runId;
+          logger.log("run.cancel", { requestId, runId: run.runId, issueKey: run.issueKey });
           run.abortController.abort();
         }
         sendJson(res, 200, { ok: true }, auth.corsOrigin);
@@ -638,6 +673,7 @@ export async function startBridgeServer(
         // attach the new SSE subscriber and replay latest state instead of starting a duplicate run.
         const activeRun = latestRunByIssue.get(issue.key.toLowerCase());
         if (activeRun && activeRun.status === "running") {
+          logAttach(activeRun);
           attachSseSubscriber(activeRun, res, auth.corsOrigin);
           return;
         }
@@ -661,7 +697,18 @@ export async function startBridgeServer(
         }
 
         const runId = crypto.randomUUID();
+        requestRunId = runId;
+        const trace = { runId, requestId, issueKey: issue.key, agentId };
         const startedAt = Date.now();
+        logger.log("run.start", trace);
+        const inStage = async <T>(stage: string, work: () => Promise<T>): Promise<T> => {
+          const start = Date.now();
+          try {
+            return await work();
+          } finally {
+            logger.log("run.stage", { ...trace, stage, durationMs: Date.now() - start });
+          }
+        };
         const startedEvent: RunRecord["startedEvent"] = {
           startedAt,
           type: "run_started",
@@ -687,9 +734,12 @@ export async function startBridgeServer(
         attachSseSubscriber(run, res, auth.corsOrigin);
 
 
-        void (async () => {
+        run.task = (async () => {
           const signal = run.abortController.signal;
           let snapshotPath: string | undefined;
+          const sensitive = [token, options.nativeToken ?? "", issue.body, ...issue.comments.map(c => c.body),
+            reqData.supplement ?? "", ...reqData.previousSupplements];
+          const safeMessage = (message: string) => sanitizeLogText(message, sensitive).slice(0, 400);
           try {
             assertNotAborted(signal);
 
@@ -703,7 +753,7 @@ export async function startBridgeServer(
                 message: `正在定位仓库 ${issue.owner}/${issue.repo}...`,
               });
 
-              const resolved = await repoResolver.resolve(issue.owner, issue.repo, config);
+              const resolved = await inStage("resolving_repo", () => repoResolver.resolve(issue.owner, issue.repo, config));
               assertNotAborted(signal);
 
               if (resolved.status === "local_hit") {
@@ -719,7 +769,7 @@ export async function startBridgeServer(
                   stage: "preparing_snapshot",
                   message: "正在创建只读隔离代码快照...",
                 });
-                repoContext = await prepareIsolatedSnapshot({
+                repoContext = await inStage("preparing_snapshot", () => prepareIsolatedSnapshot({
                   owner: issue.owner,
                   repo: issue.repo,
                   issueNumber: issue.number,
@@ -727,21 +777,21 @@ export async function startBridgeServer(
                   sourcePath: chosenCandidate.path,
                   mode: "local_snapshot",
                   remoteName: chosenCandidate.remoteName,
-                });
+                }));
               } else if (resolved.status === "cached_clone" && resolved.cachedPath) {
                 broadcast(run, {
                   type: "status",
                   stage: "preparing_snapshot",
                   message: "正在同步缓存仓库并创建只读快照...",
                 });
-                repoContext = await prepareIsolatedSnapshot({
+                repoContext = await inStage("preparing_snapshot", () => prepareIsolatedSnapshot({
                   owner: issue.owner,
                   repo: issue.repo,
                   issueNumber: issue.number,
                   activeSnapshotPaths,
-                  sourcePath: resolved.cachedPath,
+                  sourcePath: resolved.cachedPath!,
                   mode: "cached_clone",
-                });
+                }));
               } else {
                 throw new AnalysisError(
                   "repo_not_found",
@@ -767,7 +817,7 @@ export async function startBridgeServer(
               const cliSupplements = spec.transport === "cli"
                 ? [reqData.supplement ?? "", ...reqData.previousSupplements.slice().reverse()]
                 : undefined;
-              presearch = await runPresearch(repoContext.snapshotPath, issue, cliSupplements);
+              presearch = await inStage("presearching", () => runPresearch(repoContext.snapshotPath!, issue, cliSupplements));
               assertNotAborted(signal);
               broadcast(run, {
                 type: "presearch",
@@ -798,11 +848,13 @@ export async function startBridgeServer(
               : config.initialTimeoutMs;
 
             const runPrompt = spec.transport === "cli" ? runCliAnalysis : acpPool.runAnalysisPrompt.bind(acpPool);
-            const output = await runPrompt({
+            sensitive.unshift(promptText);
+            const output = await inStage("analyzing", () => runPrompt({
               spec,
               issueKey: issue.key,
               snapshotPath: repoContext.snapshotPath!,
               promptText,
+              diagnosticRedactions: sensitive,
               timeoutMs,
               sessionOptions: config.agentSessionOptions?.[spec.id],
               signal,
@@ -814,6 +866,7 @@ export async function startBridgeServer(
                 return `隔离快照检测到未预期改动（${check.dirtyFiles.slice(0, 3).join("，")}），已丢弃该快照，请勿直接信任本次输出。`;
               },
               callbacks: {
+                onDiagnostic: (event, data) => logger.log(event, { ...trace, ...data }),
                 onSessionReady: (mode) => {
                   const modeHint = mode ? `（只读模式：${mode}）` : "";
                   broadcast(run, {
@@ -846,7 +899,7 @@ export async function startBridgeServer(
                   });
                 },
               },
-            });
+            }));
 
             assertNotAborted(signal);
             broadcast(run, {
@@ -861,17 +914,23 @@ export async function startBridgeServer(
               output.result,
               reqData.supplement,
             );
-            const verified = await verifyAndEnrichResult(
+            const verified = await inStage("verifying", () => verifyAndEnrichResult(
               diffNormalized,
               repoContext,
               output.observedFiles,
-            );
+            ));
             assertNotAborted(signal);
             if (warnings.length > 0) {
               verified.untrustedWarning = warnings.join(" ");
             }
 
             const elapsedMs = Date.now() - startedAt;
+            const refs = verified.steps.flatMap(step => step.codeRefs);
+            const verifiedRefs = refs.filter(ref => ref.verified).length;
+            logger.log("run.complete", { ...trace, durationMs: elapsedMs, meta: {
+              elapsedMs, stepCount: verified.steps.length, verifiedRefs, unverifiedRefs: refs.length - verifiedRefs,
+              mode: repoContext.mode,
+            } });
             run.status = "completed";
             run.updatedAt = Date.now();
             run.latestResult = {
@@ -907,15 +966,14 @@ export async function startBridgeServer(
             run.updatedAt = Date.now();
             run.latestError = {
               code: bridgeErr.code,
-              message: bridgeErr.message,
-              hint: bridgeErr.hint,
+              message: safeMessage(bridgeErr.message),
+              hint: bridgeErr.hint && safeMessage(bridgeErr.hint),
             };
-            broadcast(run, {
-              type: "error",
-              code: bridgeErr.code,
-              message: bridgeErr.message,
-              hint: bridgeErr.hint,
+            logger.log("run.error", {
+              ...trace, level: "error", durationMs: run.updatedAt - startedAt,
+              errorCode: bridgeErr.code, message: run.latestError.message,
             });
+            broadcast(run, { type: "error", runId, ...run.latestError });
           } finally {
             for (const sub of Array.from(run.subscribers)) {
               if (!sub.writableEnded && !sub.destroyed) {
@@ -969,6 +1027,8 @@ export async function startBridgeServer(
       }
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      await Promise.allSettled(Array.from(runsById.values(), run => run.task));
+      await logger.flush();
     },
   };
 }
