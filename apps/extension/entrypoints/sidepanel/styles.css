@@ -820,12 +820,25 @@ button.step-num.checked {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
   padding: 4px 8px;
   border-bottom: 1px solid var(--border-muted);
   background: var(--bg-muted);
   font-size: 10.5px;
   color: var(--fg-muted);
+}
+.code-snippet-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.code-snippet-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .code-snippet-lines {
   overflow-x: auto;

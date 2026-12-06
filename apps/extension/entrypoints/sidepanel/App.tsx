@@ -1764,10 +1764,13 @@ export const App: React.FC = () => {
                           {activeSnippetRef?.snippet && (
                             <div className="code-snippet-box">
                               <div className="code-snippet-head">
-                                <span>
+                                <span
+                                  className="code-snippet-path"
+                                  title={`${activeSnippetRef.path}:${activeSnippetRef.snippet.targetLine}`}
+                                >
                                   {activeSnippetRef.path}:{activeSnippetRef.snippet.targetLine}
                                 </span>
-                                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                                <div className="code-snippet-actions">
                                   {activeSnippetRef.githubUrl && (
                                     <a
                                       href={activeSnippetRef.githubUrl}
